@@ -17,7 +17,7 @@ The script detects the environment, checks prerequisites, runs applicable securi
 
 ## 2. Provide security-scan.sh
 
-[Open the local script in IntelliJ IDEA](./security-scan.sh) · [View on GitHub](https://github.com/sumanthcloudm-sudo/Accidion-repo/blob/standalone-cross-platform/security-scan.sh) · [Download raw script](https://raw.githubusercontent.com/sumanthcloudm-sudo/Accidion-repo/refs/heads/standalone-cross-platform/security-scan.sh)
+[Download raw script](https://raw.githubusercontent.com/sumanthcloudm-sudo/Accidion-repo/refs/heads/standalone-cross-platform/security-scan.sh)
 
 Developers only need this standalone script from the Accidion repository. It includes the supporting scripts and default scanner configurations. The optional properties file is created automatically on the first normal scan if it is missing.
 
