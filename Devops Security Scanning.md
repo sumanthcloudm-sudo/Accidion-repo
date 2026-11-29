@@ -1,382 +1,117 @@
-# Accidion Developer Guide
+# Accidion DevSecOps Security Scanning Guide
 
-This guide is for a developer who has **already developed a Java application on their own laptop** and wants to scan that application for security findings using Accidion.
+## 1. Purpose of the Security Scripts
 
-Accidion is designed to run from **Windows (Git Bash), Linux (Bash), or macOS (Bash)**. Native end-to-end verification is not complete on every platform; tool availability and installation depend on the OS, architecture, permissions, and network access.
+The Accidion security scanning script helps developers identify security vulnerabilities in application code, dependencies, container images and infrastructure before deployment.
 
-## 1. Purpose of the security scripts
+The script detects the environment, checks prerequisites, runs applicable security scanners and generates reports to help developers identify and resolve security issues.
 
-Accidion is a separate security toolkit. **Do not copy Accidion into your Java application or replace your application's code.**
+| Scanner | Purpose |
+|---|---|
+| Gitleaks | Detect exposed credentials and secrets. |
+| Semgrep | Detect insecure source-code patterns. |
+| OWASP Dependency-Check | Identify known vulnerabilities in Java dependencies. |
+| Syft | Generate an inventory of software components (SBOM). |
+| Grype | Identify vulnerable application packages and Docker image packages. |
+| Checkov | Detect infrastructure and Dockerfile misconfigurations. |
 
-When you run the launcher against your own application, Accidion:
+## 2. Security Scanning Script (security-scan.sh)
 
-1. Uses your current working directory as the **application root**, unless you provide a different path.
-2. Discovers supported files inside that root, such as Java source, `pom.xml`, Gradle build files, JAR/WAR/EAR archives, Dockerfiles, and supported infrastructure files.
-3. Detects the operating system and CPU architecture.
-4. Verifies or, where supported and permitted, installs required tools; existing compatible tools and cached data may be reused.
-5. Runs the selected **applicable** scanners and records skipped or failed checks.
-6. Creates private JSON reports, a consolidated findings summary, and a diagnostic log.
+The standalone `security-scan.sh` script runs applicable security scans and generates JSON reports and an HTML security dashboard using a single command.
 
-**Accidion automatically discovers Java application components in the current working directory (or the configured application root) and executes the applicable security scanners.**
-
-| Security tool | What it checks |
-| --- | --- |
-| Gitleaks | Potential exposed secrets and credentials |
-| Semgrep | Source-code patterns and static security rules |
-| OWASP Dependency-Check | Known vulnerabilities in applicable Java dependencies |
-| Syft | Software Bill of Materials (SBOM) and component inventory |
-| Grype | Known package vulnerabilities; optionally a Docker image |
-| Checkov | Supported infrastructure-as-code and Dockerfile policies |
-
-Detection does not mean automatic remediation. Developers review findings, update their **own application**, test it, and rescan.
-
-### Supporting scripts
-
-| File | Purpose |
-| --- | --- |
-| `security-scan.sh` | Entry point, platform detection and input configuration |
-| `starter_kit.py` | Project discovery, scanner execution and report generation |
-| `starter_install.py` | Tool verification and permitted provisioning |
-| `starter_findings.py` | Consolidated findings and remediation guidance |
-| `security-scan.properties` | Optional application root, output path and scanner settings |
-
-## 2. Security scanning launcher: security-scan.sh
-
-**Main launcher:** [security-scan.sh](security-scan.sh)
-
-The actual `security-scan.sh` is included in the Accidion GitHub repository. You do **not** need to create another script or paste the launcher into your Java project. The launcher uses the other files shipped with the kit.
-
-Basic usage, from **your Java application root**:
-
-```bash
-bash "$HOME/devsecops/Accidion-repo/security-scan.sh"
-```
-
-That command runs the default selection of scanners (`all`). Accidion checks which scanners apply to your files; it can skip non-applicable checks.
-
-You can also specify the application explicitly from another directory:
-
-```bash
-bash "$HOME/devsecops/Accidion-repo/security-scan.sh" --project-path "/path/to/my-java-app"
-```
-
-### Scanner execution commands — choose one per run
-
-After cloning the kit (Section 3), enter your Java application root containing `pom.xml`. Accidion automatically discovers Maven and applicable application files. Choose one command below based on what you want to scan. These examples assume default properties unless overridden by the command. Run only the command you need today; there is no requirement to run every scanner each time. All commands use Bash/Git Bash on the developer's laptop, from the application root.
-
-#### Complete security scan
-
-When: before integration or release. Where: application root. Reports: all applicable scanner reports, summary and log. Docker image scanning is opt-in.
-
-```bash
-bash "$HOME/devsecops/Accidion-repo/security-scan.sh" --scanner all
-```
-
-#### Gitleaks — secret scanning
-
-When: before committing or after configuration changes. Where: application root. Report: `gitleaks-report.json`.
-
-```bash
-bash "$HOME/devsecops/Accidion-repo/security-scan.sh" --scanner gitleaks
-```
-
-#### Semgrep — source-code security
-
-When: after source-code changes. Where: application root. Report: `semgrep-report.json`.
-
-```bash
-bash "$HOME/devsecops/Accidion-repo/security-scan.sh" --scanner semgrep
-```
-
-#### OWASP Dependency-Check — Maven dependency security
-
-When: after changing Maven dependencies or when only dependency findings are needed. Where: Maven root containing `pom.xml`. Accidion detects Maven and attempts dependency resolution. Report: `dependency-check-report.json`; Maven dependency-tree JSON may also be produced.
-
-```bash
-bash "$HOME/devsecops/Accidion-repo/security-scan.sh" --scanner dependency-check
-```
-
-#### Syft — SBOM generation
-
-When: a component inventory is needed. Where: application root. Report: `syft-sbom.json` (CycloneDX JSON, not a vulnerability list).
-
-```bash
-bash "$HOME/devsecops/Accidion-repo/security-scan.sh" --scanner syft
-```
-
-#### Grype — package vulnerability scanning
-
-When: application package vulnerabilities need checking. Where: application root. Report: `grype-report.json`; Syft runs as a prerequisite when needed and may generate `syft-sbom.json`.
-
-```bash
-bash "$HOME/devsecops/Accidion-repo/security-scan.sh" --scanner grype
-```
-
-#### Checkov — infrastructure security
-
-When: infrastructure or Dockerfile changes. Where: application root with supported files. Report: `checkov-report.json` if applicable.
-
-```bash
-bash "$HOME/devsecops/Accidion-repo/security-scan.sh" --scanner checkov
-```
-
-#### Multiple scanners
-
-When: only a subset of checks is needed. Where: application root. Reports: the selected scanner outputs and any required prerequisite outputs.
-
-```bash
-bash "$HOME/devsecops/Accidion-repo/security-scan.sh" --scanner gitleaks,semgrep
-```
-
-#### Docker image only
-
-Run from the application root with Docker installed, running and accessible. Only Grype scans the image. Report: `grype-report.json`.
-
-List local images:
-
-```bash
-docker images
-```
-
-Scan an existing image (replace the name and tag):
-
-```bash
-bash "$HOME/devsecops/Accidion-repo/security-scan.sh" --scanner grype --image my-app:latest
-```
-
-Build and scan using the application Dockerfile:
-
-```bash
-bash "$HOME/devsecops/Accidion-repo/security-scan.sh" --scanner grype --build-image
-```
-
-#### Complete scan including Docker
-
-Run from the application root to scan both the application and its image.
-
-Scan all applicable targets including an existing image:
-
-```bash
-bash "$HOME/devsecops/Accidion-repo/security-scan.sh" --scanner all --image my-app:latest
-```
-
-Build the image and run the complete scan:
-
-```bash
-bash "$HOME/devsecops/Accidion-repo/security-scan.sh" --scanner all --build-image
-```
-
-Reports: applicable application reports and image findings, with `grype-sbom-report.json` when package findings are produced. Docker is optional for normal Java scans.
-
-For additional options, use `bash "$HOME/devsecops/Accidion-repo/security-scan.sh" --help`.
-
-## 3. Steps to run Accidion on your own Java application
-
-### Step 1 — Develop, build, and test your Java application
-
-For example, your laptop may already contain:
+The script is available in the **Accidion DevSecOps Scanner Kit** folder.
 
 ```text
-my-java-app/
-  pom.xml
-  src/
-    main/
-      java/
-  Dockerfile                 # optional
-  infrastructure/            # optional
+Accidion DevSecOps Scanner Kit/
+├── Devops Security Scanning.md
+└── security-scan.sh
 ```
 
-Your application can use Maven or Gradle. Finish its normal build and tests before scanning. For Maven, open the application root and run `mvn clean verify` if Maven and the appropriate JDK are installed. Your real source and build files remain in **your own application directory**.
+After the scan, developers can open `reports/security-dashboard.html`, when generated, to review security findings, severity levels and recommended fixes. A private copy is also available in the scan's private report directory.
 
-### Step 2 — Check prerequisites on your laptop
+## 3. Steps to Run the Security Scan
 
-- **Windows:** open **Git Bash**. Use a supported native Windows Python installation.
-- **Linux:** open **Bash**.
-- **macOS:** open **Bash**.
-- **All platforms:** Git, a writable home directory, and approved network access are needed for cloning and first-run downloads.
-- **Automatic tool setup:** Accidion automatically detects and attempts to install missing Python and security scanning tools on supported operating systems.
-- **Java builds/dependency checks:** use an appropriate JDK (Java 11 or newer for Dependency-Check), Maven/Gradle as applicable, and reachable approved dependency repositories.
-- **Docker:** optional, only for image scanning.
+1. Copy the standalone `security-scan.sh` from the **Accidion DevSecOps Scanner Kit** folder and paste it into your application root directory.
+2. Open the terminal in your application root directory.
+3. Execute the following command:
 
-Accidion may provision some missing prerequisites/tools on supported systems, but it does not bypass administrator permissions, system security policy, or network restrictions. If an essential prerequisite cannot be provisioned, obtain an approved installation.
+   ```bash
+   bash security-scan.sh
+   ```
 
-### Step 3 — Clone the Accidion kit once
+**Note:** The first security scan may take longer due to security tool downloads and vulnerability database updates. If required Ubuntu system prerequisites are missing and cannot be installed automatically, contact the system administrator.
 
-Run these commands in Git Bash or Bash:
+## 4. Properties File Configuration
+
+The `security-scan.properties` file allows developers to configure the application root path, report output path, scanner selection and Docker image inputs without modifying the scanning script.
+
+### Step 1: Execute the Security Scan
+
+Run the following command from your application root directory:
 
 ```bash
-mkdir -p "$HOME/devsecops"
-git clone https://github.com/sumanthcloudm-sudo/Accidion-repo.git "$HOME/devsecops/Accidion-repo"
+bash security-scan.sh
 ```
 
-This is a **one-time clone**. Keep it separate from your Java application. In a team environment, use the organization-approved version/revision of the kit.
+The script creates the default properties file during a normal first run if it is missing.
 
-### Step 4 — Enter your Java application's root directory
-
-The next command is an **example**, not an automatic location.
-
-For Windows Git Bash:
-
-```bash
-cd "/c/Users/yourname/projects/my-java-app"
-```
-
-For Linux or macOS:
-
-```bash
-cd "$HOME/projects/my-java-app"
-```
-
-Verify the current folder using:
-
-```bash
-pwd
-ls
-```
-
-For Maven, look for `pom.xml`.
-
-**Replace the example path with the actual path to your Java application.** The folder you enter is what Accidion scans. If you do not want to change directories, use `--project-path` instead.
-
-### Step 5 — Run one security scanning command
-
-From your Java application root, choose **one** of the following commands.
-
-Complete scan (default properties):
-
-```bash
-bash "$HOME/devsecops/Accidion-repo/security-scan.sh"
-```
-
-Maven dependency scan only:
-
-```bash
-bash "$HOME/devsecops/Accidion-repo/security-scan.sh" --scanner dependency-check
-```
-
-Existing Docker image only (replace the image name and tag):
-
-```bash
-bash "$HOME/devsecops/Accidion-repo/security-scan.sh" --scanner grype --image my-app:latest
-```
-
-For other individual scanners or combinations, use Section 2.
-
-Accidion discovers the applicable project files, checks required tools, runs applicable scanners, and prints progress and the **exact report directory**.
-
-If you first want to see what Accidion detects without running scans:
-
-```bash
-bash "$HOME/devsecops/Accidion-repo/security-scan.sh" --dry-run
-```
-
-The first full run may download tools, Java dependencies, or vulnerability databases. Missing prerequisites, unsupported scanner packages, build problems, and blocked downloads can cause scans to fail or be skipped. Read the reported statuses rather than assuming every tool ran.
-
-### Step 6 — Fix findings in your Java application and rescan
-
-Open the new `security-summary.json`, review the scanner statuses and findings, then open the reported files in your own Java application. Fix confirmed vulnerabilities, rebuild, rerun tests, and repeat the **same** security-scan command.
-
-**Next time:** do **not** clone the kit again. Open a terminal, enter your application's root, and repeat Step 5.
-
-## 4. Optional properties file: application root and output path
-
-**Configuration file:** [security-scan.properties](security-scan.properties), inside the **Accidion kit directory**.
-
-The file is optional. If left blank, the launcher scans the **current working directory** and writes reports under a private default directory. You do not need to change the properties file for normal use.
-
-Default properties shipped with the kit:
+**Default Properties Configuration:**
 
 ```properties
-PROJECT_ROOT=
+PROJECT_ROOT=.
 OUTPUT_DIR=
 SCANNERS=all
 DOCKER_IMAGE=
 BUILD_IMAGE=false
 ```
 
-| Property | Purpose | Default behavior |
-| --- | --- | --- |
-| `PROJECT_ROOT` | Path to the developer's Java application | Current directory |
-| `OUTPUT_DIR` | Parent directory for private scan reports | `~/.accidion/reports/` |
-| `SCANNERS` | `all` or comma-separated scanner names | `all` |
-| `DOCKER_IMAGE` | Existing authorized local Docker image name | Empty; no explicit image requested |
-| `BUILD_IMAGE` | Build and scan a Docker image | `false` |
+### Step 2: Configure the Required Inputs
 
-Example for a Linux developer who wants fixed paths (macOS typically uses `/Users/yourname` instead of `/home/yourname`):
+Developers can customize the properties based on their application requirements. If the properties file is not present, save the configuration as `security-scan.properties` in the application root directory.
 
 ```properties
-PROJECT_ROOT=/home/yourname/projects/my-java-app
-OUTPUT_DIR=/home/yourname/security-reports
-SCANNERS=all
+PROJECT_ROOT=/home/developer/payment-service
+OUTPUT_DIR=/home/developer/security-reports
+SCANNERS=gitleaks,semgrep
 DOCKER_IMAGE=
 BUILD_IMAGE=false
 ```
 
-Replace those paths with the actual application and report paths. On Windows, use the paths appropriate to Git Bash/your filesystem instead; do not copy Linux paths to Windows. **The report directory must be outside your application directory** to avoid accidentally scanning or committing sensitive results.
+| Property | Description |
+|---|---|
+| `PROJECT_ROOT` | Application root path. Use `.` for the directory containing the properties file. |
+| `OUTPUT_DIR` | Private report parent directory outside the application, with write access. Leave blank to use the default private location (`~/.accidion/reports/`). |
+| `SCANNERS` | Use `all` or select individual or multiple scanners: `gitleaks`, `semgrep`, `dependency-check`, `syft`, `grype`, `checkov`. Separate multiple scanners with commas. |
+| `DOCKER_IMAGE` | Specify the local image name and tag, such as `payment-service:latest`. Use `docker images` to identify the image and select `grype` or `all`. Ensure Docker is running. Leave blank if not required. |
+| `BUILD_IMAGE` | Set `true` to build and scan a Docker image or `false` to skip building. Select `grype` or `all` when building and leave `DOCKER_IMAGE` blank. |
 
-To configure Maven-only scanning as a recurring default, use `SCANNERS=dependency-check`, `DOCKER_IMAGE=` and `BUILD_IMAGE=false`. For Docker-only scanning, use `SCANNERS=grype`, `DOCKER_IMAGE=my-app:latest` and `BUILD_IMAGE=false`. Run the same launcher after saving. For occasional scanner selection, keep default properties and use command-line flags instead. Clear configured Docker properties before switching to a scanner that does not include Grype.
+### Step 3: Run with the Updated Configuration
 
-Alternatively, keep properties at their defaults and pass values directly:
+Save `security-scan.properties` and execute:
 
 ```bash
-bash "$HOME/devsecops/Accidion-repo/security-scan.sh" --project-path "/path/to/my-java-app" --report-dir "/path/to/private-reports"
+bash security-scan.sh
 ```
 
-Explicit command-line options take precedence over corresponding properties. The kit's properties file is read when the launcher starts; it is not a file you put inside every developer application.
+The script automatically reads the configured inputs and runs the applicable security scanners.
 
-## 5. Security reports: where to find them and how to read them
+## 5. Understanding the Security Reports
 
-After a scan, Accidion prints the **exact report location**. By default, reports are saved privately on the developer's laptop under:
+After a completed scan, generated reports are exported to the application's `reports/` directory. Private per-run reports are also stored under `~/.accidion/reports/` by default or under the custom parent directory specified using `OUTPUT_DIR` in `security-scan.properties`. The script prints the exact private report location.
 
-```text
-~/.accidion/reports/<application-name>/scan-<timestamp>-<id>/
-```
+Open `reports/security-dashboard.html`, if generated, in a web browser to view security findings, severity levels and recommended fixes. Alternatively, open the dashboard from the private run directory.
 
-A new scan creates a separate run directory. Your application source is **not automatically modified**, and scan reports are **not automatically committed to your Java application's Git repository**.
+### Generated Security Reports
 
-| Report file | What the developer learns |
-| --- | --- |
-| `security-summary.json` | **Start here.** Application name, scanner statuses, detected findings, severity, source location when available, remediation guidance and evidence |
-| `gitleaks-report.json` | Potential exposed secrets |
-| `semgrep-report.json` | Static-code rule findings and scanner errors |
-| `dependency-check-report.json` | Dependency vulnerabilities and available CVE evidence |
-| `syft-sbom.json` | Component inventory (SBOM); not a vulnerability list |
-| `grype-report.json` | Known vulnerable packages or image components |
-| `checkov-report.json` | Supported infrastructure policy failures |
-| `run.log` | Redacted execution diagnostics and scanner/build errors |
+| Scanner | Report | Description |
+|---|---|---|
+| Gitleaks | `gitleaks-report.json` | Detects exposed secrets, passwords and credentials. |
+| Semgrep | `semgrep-report.json` | Identifies security issues in source code. |
+| OWASP Dependency-Check | `dependency-check-report.json` | Identifies vulnerabilities in application dependencies. |
+| Syft | `syft-sbom.json` | Lists application software components and versions (SBOM). |
+| Grype | `grype-report.json` | Identifies vulnerabilities in application packages and Docker images. |
+| Checkov | `checkov-report.json` | Identifies security issues in infrastructure configurations and Dockerfiles. |
+| Security Dashboard | `security-dashboard.html` | Displays security findings in a readable format. |
+| Security Summary | `security-summary.json` | Provides consolidated scanner statuses, findings and remediation details. |
 
-An image scan alongside package scanning can also produce `grype-sbom-report.json`; a Maven scan may produce a dependency-tree JSON file. **Only reports produced by applicable, completed stages may be present.** A missing file may indicate an unselected, skipped, or failed scanner.
-
-### Complete versus individual scanner reports
-
-Every completed scan normally generates `security-summary.json` and `run.log`. Native scanner reports are generated only for executed stages that produce output. Unselected stages do not generate their native reports.
-
-| Scan selection | Expected native scanner reports (in addition to summary and log) |
-| --- | --- |
-| `--scanner all` | All applicable scanner outputs: Gitleaks, Semgrep, Dependency-Check, Syft, Grype and Checkov |
-| `--scanner dependency-check` | `dependency-check-report.json` (and possible Maven dependency-tree JSON) |
-| `--scanner gitleaks` | `gitleaks-report.json` |
-| `--scanner semgrep` | `semgrep-report.json` |
-| `--scanner syft` | `syft-sbom.json` |
-| `--scanner grype` | `grype-report.json` and required Syft SBOM when applicable |
-| `--scanner checkov` | `checkov-report.json` when applicable |
-| `--scanner grype --image my-app:latest` | `grype-report.json` for the image only |
-| `--scanner grype --build-image` | `grype-report.json` for the built image |
-| `--scanner gitleaks,semgrep` | Gitleaks and Semgrep reports |
-| `--scanner all --image my-app:latest` | Applicable scanner outputs plus image findings and possible `grype-sbom-report.json` |
-
-Reports are generated based on the selected and applicable scanners. Some scanners may require additional prerequisite reports. Review `security-summary.json` to identify completed, skipped or failed scans.
-
-### How a developer uses the findings
-
-1. Open `security-summary.json` in VS Code or another JSON viewer.
-2. Check each scanner's `status` and reason. A skipped or failed scanner is **not** evidence of a clean scan.
-3. Review `issues`, especially `scanner_name`, `issue_name`, `severity`, `source_file` or `relative_file_path`, `start_line` when available, `affected_dependency`, and `recommended_remediation`.
-4. Open the actual source file, manifest, or infrastructure file in **your application**. Dependency findings may identify a package instead of a line number.
-5. Fix the problem, rebuild and test the application, and run the scan again.
-
-Do not publish reports containing sensitive project information or credentials. Scanner results may require manual triage and approved risk decisions. A completed scan or a process exit code of zero does **not** prove your application has zero vulnerabilities.
-
----
-
-**Developer workflow in one sentence:** Build and test your own Java application → clone Accidion once → enter that application's root → run `security-scan.sh` → review private JSON findings → fix your application → rescan.
+**Note:** Reports depend on scanner selection, applicability and execution status. Review findings and failed or skipped scans, fix confirmed vulnerabilities and rescan. Store reports securely and do not commit sensitive results.
