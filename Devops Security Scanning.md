@@ -75,22 +75,15 @@ BUILD_IMAGE=false
 
 | Property | Description |
 |---|---|
-| `PROJECT_ROOT` | Enter your application root path. Use `.` for the directory containing the properties file. |
-| `OUTPUT_DIR` | Enter your preferred private report output path outside the application, with write access. Leave blank to use the default location. |
-| `SCANNERS` | Use `all` to run all applicable scanners or specify the required scanners separated by commas. |
-| `DOCKER_IMAGE` | Enter your local Docker image name and tag, such as `payment-service:latest`. Leave blank if not required. |
+| `PROJECT_ROOT` | Application root path. Use `.` for the directory containing the properties file. |
+| `OUTPUT_DIR` | Private report output path outside the application, with write access. Leave blank to use the default location. |
+| `SCANNERS` | Use `all` for all applicable scanners, `gitleaks` for a single scanner or `gitleaks,semgrep` for multiple scanners. |
+| `DOCKER_IMAGE` | Local Docker image name and tag, such as `payment-service:latest`. Leave blank if not required. |
 | `BUILD_IMAGE` | Set `true` to build and scan a Docker image or `false` to skip building. Leave `DOCKER_IMAGE` blank when building. |
 
 **Available scanners:** `gitleaks`, `semgrep`, `dependency-check`, `syft`, `grype`, `checkov`.
 
-| Scanner configuration | Description |
-|---|---|
-| `SCANNERS=all` | Run all applicable security scanners. |
-| `SCANNERS=gitleaks` | Run a single scanner. |
-| `SCANNERS=gitleaks,semgrep` | Run multiple selected scanners. |
-| `SCANNERS=grype` | Run Grype for package or Docker image vulnerability scanning. |
-
-Use `docker images` to identify the local image name and tag. Set `DOCKER_IMAGE` and select `grype` or `all`. Ensure Docker is running.
+**Docker image scanning:** Use `docker images` to identify the local image name and tag. Set `DOCKER_IMAGE` and select `grype` or `all`. Ensure Docker is running.
 
 ### Step 3: Run with the Updated Configuration
 
