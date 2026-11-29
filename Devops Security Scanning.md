@@ -93,6 +93,18 @@ SCANNERS=gitleaks,semgrep
 
 Use `SCANNERS=all` for all applicable scanners or specify individual scanners separated by commas.
 
+**Example 3: Scan an Existing Local Docker Image**
+
+```properties
+PROJECT_ROOT=.
+OUTPUT_DIR=
+SCANNERS=all
+DOCKER_IMAGE=payment-service:latest
+BUILD_IMAGE=false
+```
+
+Replace `payment-service:latest` with your local Docker image name and tag. Docker must be running and the image must exist locally. Use `SCANNERS=grype` to run Grype scanning only. Keep `BUILD_IMAGE=false` to scan the existing image without building a new one.
+
 **Step 4: Execute the Security Scan**
 
 Save the properties file and run:
