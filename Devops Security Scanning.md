@@ -68,6 +68,16 @@ BUILD_IMAGE=false
 
 Replace the sample paths with your actual paths. Application reports are exported to `/home/developer/payment-service/reports/`, while detailed scan history and logs are stored under `/home/developer/security-reports/`.
 
+### Example: Run Specific Scanners
+
+To run only secret scanning and code security scanning, set:
+
+```properties
+SCANNERS=gitleaks,semgrep
+```
+
+Available scanner names: `gitleaks`, `semgrep`, `dependency-check`, `syft`, `grype`, `checkov`. Use `SCANNERS=all` to run all applicable scanners. Keep the other properties as required. Grype may also require Syft for application SBOM scanning.
+
 | Property | Description | Default |
 | --- | --- | --- |
 | `PROJECT_ROOT` | Application path to scan. Use `.` or an absolute path. | `.` |
