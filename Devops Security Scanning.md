@@ -83,7 +83,7 @@ BUILD_IMAGE=false
 
 **Available scanners:** `gitleaks`, `semgrep`, `dependency-check`, `syft`, `grype`, `checkov`.
 
-**Docker image scanning:** Use `docker images` to identify the local image name and tag. Set `DOCKER_IMAGE` and select `grype` or `all`. Ensure Docker is running.
+**Docker image scanning:** Run `docker images` to identify the local image name and tag. Select `grype` or `all` and ensure Docker is running.
 
 ### Step 3: Run with the Updated Configuration
 
