@@ -43,77 +43,57 @@ After the scan, developers can open `reports/security-dashboard.html`, when gene
 
 The `security-scan.properties` file allows developers to pass application root path, report output path, scanner selection and Docker image inputs without modifying the scanning script.
 
-### Step 1: Configure the Properties File
+### Step 1: Execute the Security Scan
 
-Open or create `security-scan.properties` in your application root directory and configure the required inputs.
+Run the following command from your application root directory:
+
+```bash
+bash security-scan.sh
+```
+
+**Default Properties Configuration:**
+
+```properties
+PROJECT_ROOT=.
+OUTPUT_DIR=
+SCANNERS=all
+DOCKER_IMAGE=
+BUILD_IMAGE=false
+```
+
+### Step 2: Configure the Required Inputs
+
+Developers can customize the properties based on their application requirements. If the properties file is not present, save the configuration as `security-scan.properties` in the application root directory.
 
 ```properties
 PROJECT_ROOT=/home/developer/payment-service
 OUTPUT_DIR=/home/developer/security-reports
-SCANNERS=all
+SCANNERS=gitleaks,semgrep
 DOCKER_IMAGE=
 BUILD_IMAGE=false
 ```
 
 | Property | Description |
 |---|---|
-| `PROJECT_ROOT` | Application root path. Use `.` for the directory containing the properties file. |
-| `OUTPUT_DIR` | Private report output path outside the application, with write access. Leave blank to use the default location. |
-| `SCANNERS` | Run all applicable scanners or select specific scanners. |
-| `DOCKER_IMAGE` | Local Docker image name and tag. Leave blank if not required. |
-| `BUILD_IMAGE` | Set `true` to build and scan an image or `false` to skip building. Leave `DOCKER_IMAGE` blank when building. |
+| `PROJECT_ROOT` | Enter your application root path. Use `.` for the directory containing the properties file. |
+| `OUTPUT_DIR` | Enter your preferred private report output path outside the application, with write access. Leave blank to use the default location. |
+| `SCANNERS` | Use `all` to run all applicable scanners or specify the required scanners separated by commas. |
+| `DOCKER_IMAGE` | Enter your local Docker image name and tag, such as `payment-service:latest`. Leave blank if not required. |
+| `BUILD_IMAGE` | Set `true` to build and scan a Docker image or `false` to skip building. Leave `DOCKER_IMAGE` blank when building. |
 
-### Step 2: Select the Required Scanners
+**Available scanners:** `gitleaks`, `semgrep`, `dependency-check`, `syft`, `grype`, `checkov`.
 
-**Run all applicable scanners:**
+For Docker image scanning, use `docker images` to identify the image name and tag, then configure `DOCKER_IMAGE` and select `grype` or `all`. Ensure Docker is running.
 
-```properties
-SCANNERS=all
-```
+### Step 3: Run with the Updated Configuration
 
-**Run specific scanners:**
-
-```properties
-SCANNERS=gitleaks,semgrep
-```
-
-Available scanners: `gitleaks`, `semgrep`, `dependency-check`, `syft`, `grype`, `checkov`.
-
-**Scan an existing Docker image:**
-
-Run `docker images` to identify the local image name and tag, then update the following properties:
-
-```properties
-SCANNERS=grype
-DOCKER_IMAGE=payment-service:latest
-BUILD_IMAGE=false
-```
-
-Replace `payment-service:latest` with your actual Docker image name and tag. Ensure Docker is running.
-
-### Step 3: Execute the Security Scan
-
-Save the properties file and execute:
+Save `security-scan.properties` and execute:
 
 ```bash
 bash security-scan.sh
 ```
 
 The script automatically reads the configured inputs and runs the applicable security scanners.
-
-Alternatively, developers can select specific scanners directly using the following command:
-
-```bash
-bash security-scan.sh --scanner gitleaks,semgrep
-```
-
-For Docker image scanning:
-
-```bash
-bash security-scan.sh --scanner grype --image payment-service:latest
-```
-
-If Docker image scanning is configured, the scanner selection must include Grype (or `all`).
 
 ## 5. Understanding the Security Reports
 
