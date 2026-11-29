@@ -77,13 +77,10 @@ BUILD_IMAGE=false
 |---|---|
 | `PROJECT_ROOT` | Application root path. Use `.` for the directory containing the properties file. |
 | `OUTPUT_DIR` | Private report output path outside the application, with write access. Leave blank to use the default location. |
-| `SCANNERS` | Use `all` for all applicable scanners, `gitleaks` for a single scanner or `gitleaks,semgrep` for multiple scanners. |
-| `DOCKER_IMAGE` | Local Docker image name and tag, such as `payment-service:latest`. Leave blank if not required. |
+| `SCANNERS` | Use `all` or select individual or multiple scanners: `gitleaks`, `semgrep`, `dependency-check`, `syft`, `grype`, `checkov`. Separate multiple scanners with commas. |
+| `DOCKER_IMAGE` | Specify the local image name and tag, such as `payment-service:latest`. Use `docker images` to identify the image and select `grype` or `all`. Ensure Docker is running. Leave blank if not required. |
 | `BUILD_IMAGE` | Set `true` to build and scan a Docker image or `false` to skip building. Leave `DOCKER_IMAGE` blank when building. |
 
-**Available scanners:** `gitleaks`, `semgrep`, `dependency-check`, `syft`, `grype`, `checkov`.
-
-**Docker image scanning:** Run `docker images` to identify the local image name and tag. Select `grype` or `all` and ensure Docker is running.
 
 ### Step 3: Run with the Updated Configuration
 
