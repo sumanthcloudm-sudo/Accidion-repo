@@ -147,7 +147,37 @@ DOCKER_IMAGE=payment-service:latest
 BUILD_IMAGE=false
 ```
 
-Replace `payment-service:latest` with your local Docker image name and tag. Ensure Docker is running. Use `SCANNERS=grype` for Grype-only scanning.
+| Property | Input explanation |
+|---|---|
+| `PROJECT_ROOT=.` | Scan the directory containing the properties file or specify an absolute application path. |
+| `OUTPUT_DIR=` | Use the default private report location or specify a custom output directory outside the application. |
+| `SCANNERS=all` | Run all applicable security scanners, including Grype for Docker image scanning. |
+| `DOCKER_IMAGE=payment-service:latest` | Specify the existing local Docker image name and tag. |
+| `BUILD_IMAGE=false` | Scan the existing Docker image without building a new image. |
+
+**Example with custom application and output paths:**
+
+```properties
+PROJECT_ROOT=/home/developer/payment-service
+OUTPUT_DIR=/home/developer/security-reports
+SCANNERS=all
+DOCKER_IMAGE=payment-service:latest
+BUILD_IMAGE=false
+```
+
+Replace the sample paths and Docker image name with your actual values. Ensure Docker is running and the image exists locally.
+
+To select only Grype for Docker image scanning, specify:
+
+```properties
+SCANNERS=grype
+```
+
+Save the properties file and execute:
+
+```bash
+bash security-scan.sh
+```
 
 **Step 4: Execute the Security Scan**
 
