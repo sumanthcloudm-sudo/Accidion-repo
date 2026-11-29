@@ -103,7 +103,7 @@ DOCKER_IMAGE=payment-service:latest
 BUILD_IMAGE=false
 ```
 
-Replace `payment-service:latest` with your local Docker image name and tag. Docker must be running and the image must exist locally. Use `SCANNERS=grype` to run Grype scanning only. Keep `BUILD_IMAGE=false` to scan the existing image without building a new one.
+Replace `payment-service:latest` with your local Docker image name and tag. Ensure Docker is running. Use `SCANNERS=grype` for Grype-only scanning.
 
 **Step 4: Execute the Security Scan**
 
