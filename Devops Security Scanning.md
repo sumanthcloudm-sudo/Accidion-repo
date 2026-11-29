@@ -17,9 +17,9 @@ The script detects the environment, checks prerequisites, runs applicable securi
 
 ## 2. Security Scanning Script (security-scan.sh)
 
-The `security-scan.sh` script automates the security scanning process using a single command. Developers can use this script to scan their application and generate security reports.
+The `security-scan.sh` script runs all applicable security scans and generates reports using a single command.
 
-The script is provided along with this document in the shared folder.
+The script is available in the **Accidion DevSecOps Scanner Kit** folder.
 
 ## 3. Steps to run the security scan
 
