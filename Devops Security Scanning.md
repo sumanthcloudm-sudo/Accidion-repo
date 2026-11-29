@@ -90,9 +90,7 @@ BUILD_IMAGE=false
 | `SCANNERS=gitleaks,semgrep` | Run multiple selected scanners. |
 | `SCANNERS=grype` | Run Grype for package or Docker image vulnerability scanning. |
 
-Select any individual scanner or combination of scanners based on your application requirements. Separate multiple scanner names with commas.
-
-For Docker image scanning, use `docker images` to identify the image name and tag, then configure `DOCKER_IMAGE` and select `grype` or `all`. Ensure Docker is running.
+Use `docker images` to identify the local image name and tag. Set `DOCKER_IMAGE` and select `grype` or `all`. Ensure Docker is running.
 
 ### Step 3: Run with the Updated Configuration
 
