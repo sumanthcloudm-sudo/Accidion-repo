@@ -128,9 +128,9 @@ The script automatically reads the configured inputs from the properties file.
 
 ## 5. Understanding the Security Reports
 
-After the security scan, available application reports are automatically exported to the application's `reports/` directory.
+After the security scan, reports are available in the application's `reports/` directory.
 
-Open `reports/security-dashboard.html`, when available, in a web browser to review the security findings, severity levels and recommended fixes.
+Open `reports/security-dashboard.html`, if generated, in a web browser to view security findings, severity levels and recommended fixes.
 
 ### Generated Security Reports
 
