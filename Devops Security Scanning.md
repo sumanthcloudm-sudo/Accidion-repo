@@ -144,5 +144,3 @@ Open `reports/security-dashboard.html`, when available, in a web browser to revi
 | Checkov | `checkov-report.json` | Identifies security issues in infrastructure configurations and Dockerfiles. |
 | Security Dashboard | `security-dashboard.html` | Displays security findings in a readable format. |
 | Security Summary | `security-summary.json` | Provides consolidated scanner statuses, findings and remediation details. |
-
-
