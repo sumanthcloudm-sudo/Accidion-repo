@@ -83,12 +83,10 @@ Use `SCANNERS=all` for all applicable scanners or specify individual scanners se
 | Property | Description |
 |---|---|
 | `PROJECT_ROOT` | Application path to scan. |
-| `OUTPUT_DIR` | Optional custom report output path. |
+| `OUTPUT_DIR` | Optional report output path outside the application directory, with write access. |
 | `SCANNERS` | Select all or specific security scanners. |
 | `DOCKER_IMAGE` | Existing local Docker image to scan. |
 | `BUILD_IMAGE` | Build and scan a Docker image. Leave `DOCKER_IMAGE` blank when enabled. |
-
-**Note:** Custom output paths must be writable and outside the application directory.
 
 3. Save the properties file and run the script again to apply the updated configuration:
 
