@@ -85,13 +85,37 @@ Replace the sample paths with your actual paths.
 
 **Example 2: Run Specific Scanners**
 
+To execute specific security scanners, update the `SCANNERS` property in `security-scan.properties`.
+
 ```properties
+PROJECT_ROOT=.
+OUTPUT_DIR=
 SCANNERS=gitleaks,semgrep
+DOCKER_IMAGE=
+BUILD_IMAGE=false
 ```
 
-**Available scanners:** `gitleaks`, `semgrep`, `dependency-check`, `syft`, `grype`, `checkov`.
+The following table shows how to select individual or multiple scanners.
 
-Use `SCANNERS=all` for all applicable scanners or specify individual scanners separated by commas.
+| Configuration | Scanner execution |
+|---|---|
+| `SCANNERS=all` | All applicable scanners |
+| `SCANNERS=gitleaks` | Secret scanning |
+| `SCANNERS=semgrep` | Source code scanning |
+| `SCANNERS=dependency-check` | Dependency vulnerability scanning |
+| `SCANNERS=syft` | SBOM generation |
+| `SCANNERS=grype` | Package or container vulnerability scanning |
+| `SCANNERS=checkov` | Infrastructure security scanning |
+| `SCANNERS=gitleaks,semgrep` | Secret and source code scanning |
+| `SCANNERS=dependency-check,syft,grype` | Dependency scanning, SBOM generation and vulnerability scanning |
+
+Save the properties file and execute:
+
+```bash
+bash security-scan.sh
+```
+
+The script automatically reads the configured inputs and runs the selected applicable scanners. Required supporting tools may also run, such as Syft for Grype application package scanning.
 
 **Example 3: Scan an Existing Local Docker Image**
 
