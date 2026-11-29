@@ -43,20 +43,23 @@ After the scan, developers can open `reports/security-dashboard.html`, when gene
 
 The `security-scan.properties` file allows developers to pass inputs without modifying the scanning script.
 
-1. Run `bash security-scan.sh` from the application root directory. On the first normal run, the script automatically creates `security-scan.properties` if it does not exist.
-2. Open the generated properties file and update the required input values. The default configuration is:
+### Steps to Configure
 
-   ```properties
-   PROJECT_ROOT=.
-   OUTPUT_DIR=
-   SCANNERS=all
-   DOCKER_IMAGE=
-   BUILD_IMAGE=false
-   ```
+1. Run `bash security-scan.sh` from the application root directory. The script automatically creates the properties file if it does not exist.
+2. Open `security-scan.properties` and update the required inputs.
+3. Save the file and run `bash security-scan.sh` again.
 
-### Example: Custom Application and Output Paths
+### Default Configuration
 
-For a Java application named `payment-service`, update the generated properties file as follows:
+```properties
+PROJECT_ROOT=.
+OUTPUT_DIR=
+SCANNERS=all
+DOCKER_IMAGE=
+BUILD_IMAGE=false
+```
+
+### Example 1: Custom Application and Output Paths
 
 ```properties
 PROJECT_ROOT=/home/developer/payment-service
@@ -66,11 +69,9 @@ DOCKER_IMAGE=
 BUILD_IMAGE=false
 ```
 
-Replace the sample paths with your actual paths. Application reports are exported to `/home/developer/payment-service/reports/`, while detailed scan history and logs are stored under `/home/developer/security-reports/`.
+Replace the sample paths with your actual paths.
 
-### Example: Run Specific Scanners
-
-To run only secret scanning and code security scanning, set:
+### Example 2: Run Specific Scanners
 
 ```properties
 SCANNERS=gitleaks,semgrep
@@ -80,6 +81,8 @@ SCANNERS=gitleaks,semgrep
 
 Use `SCANNERS=all` for all applicable scanners or specify individual scanners separated by commas.
 
+### Property Description
+
 | Property | Description |
 |---|---|
 | `PROJECT_ROOT` | Application path to scan. |
@@ -87,12 +90,6 @@ Use `SCANNERS=all` for all applicable scanners or specify individual scanners se
 | `SCANNERS` | Select all or specific security scanners. |
 | `DOCKER_IMAGE` | Existing local Docker image to scan. |
 | `BUILD_IMAGE` | Build and scan a Docker image. Leave `DOCKER_IMAGE` blank when enabled. |
-
-3. Save the properties file and run the script again to apply the updated configuration:
-
-   ```bash
-   bash security-scan.sh
-   ```
 
 The script automatically reads the configured inputs from the properties file.
 
