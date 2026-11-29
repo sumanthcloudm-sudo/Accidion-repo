@@ -145,24 +145,4 @@ Open `reports/security-dashboard.html`, when available, in a web browser to revi
 | Security Dashboard | `security-dashboard.html` | Displays security findings in a readable format. |
 | Security Summary | `security-summary.json` | Provides consolidated scanner statuses, findings and remediation details. |
 
-### Understanding Scanner Status
-
-| Status | Meaning |
-|---|---|
-| Success | Scanner completed successfully. Findings may still exist. |
-| Skipped | Scanner was not selected or had no applicable inputs. |
-| Unavailable | Scanner or required prerequisites were unavailable. |
-| Failed | Scanner execution did not complete successfully. |
-
-### Understanding Severity Levels
-
-| Severity | Recommended Action |
-|---|---|
-| Critical | Prioritize immediate remediation. |
-| High | Investigate and fix as a high priority. |
-| Medium | Review and fix according to security policy. |
-| Low | Review and address according to risk. |
-| Unknown | Investigate to determine the security risk. |
-
-**Note:** A successful scan indicates that the scanner completed execution. It does not mean the application is vulnerability-free.
 
