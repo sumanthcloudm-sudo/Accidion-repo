@@ -94,7 +94,7 @@ Use `SCANNERS=all` for all applicable scanners or specify individual scanners se
    bash security-scan.sh
    ```
 
-The script automatically reads the configured inputs. Application reports are exported to the scanned application's `reports/` directory. Relative paths are resolved from the properties file's directory.
+The script automatically reads the configured inputs from the properties file.
 
 ## 5. Explain the security reports
 
