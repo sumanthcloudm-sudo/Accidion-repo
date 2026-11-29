@@ -95,6 +95,26 @@ DOCKER_IMAGE=
 BUILD_IMAGE=false
 ```
 
+| Property | Input explanation |
+|---|---|
+| `PROJECT_ROOT=.` | Scan the directory containing the properties file. Specify an absolute path to scan another application. |
+| `OUTPUT_DIR=` | Leave blank to use the default private report location or specify a custom output directory outside the application. |
+| `SCANNERS=gitleaks,semgrep` | Run Gitleaks and Semgrep scanners. |
+| `DOCKER_IMAGE=` | Leave blank when Docker image scanning is not required. |
+| `BUILD_IMAGE=false` | Do not build a Docker image. |
+
+**Example with custom application path, output path and specific scanners:**
+
+```properties
+PROJECT_ROOT=/home/developer/payment-service
+OUTPUT_DIR=/home/developer/security-reports
+SCANNERS=gitleaks,semgrep
+DOCKER_IMAGE=
+BUILD_IMAGE=false
+```
+
+Replace the sample paths with your actual application and output directory paths.
+
 The following table shows how to select individual or multiple scanners.
 
 | Configuration | Scanner execution |
