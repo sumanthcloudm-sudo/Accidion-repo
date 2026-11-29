@@ -126,37 +126,55 @@ The script automatically reads the configured inputs from the properties file.
 | `BUILD_IMAGE` | Build and scan a Docker image. Leave `DOCKER_IMAGE` blank when enabled. |
 
 
-## 5. Explain the security reports
+## 5. Understanding the Security Reports
 
-Open `reports/security-summary.json` in the scanned application root. The `reports/` folder contains sanitized JSON exports from successful scanners and the HTML dashboard when generated. Open `reports/security-dashboard.html` in a web browser for a human-readable view of the scan. Accidion also prints the private run location, which defaults to `~/.accidion/reports/<application-name>/scan-<timestamp>-<id>/`. Set `OUTPUT_DIR` to change the private report parent. Each private run directory contains `run.log` and any available diagnostics, which can include partial scanner output.
+After the security scan, available application reports are automatically exported to the application's `reports/` directory.
 
-| Scanner | Report | What it contains |
+Open `reports/security-dashboard.html`, when available, in a web browser to review the security findings, severity levels and recommended fixes.
+
+### Generated Security Reports
+
+| Scanner | Report | Description |
 |---|---|---|
-| Gitleaks | `gitleaks-report.json` | Potential secrets and credentials in application files, with rule and file location details. |
-| Semgrep | `semgrep-report.json` | Static analysis findings from bundled Java and SQL rules, with affected files and lines where available. |
-| OWASP Dependency-Check | `dependency-check-report.json` | Known vulnerabilities in dependencies identified from applicable builds and archives, with affected dependencies and available CVE details. |
-| Syft | `syft-sbom.json` | CycloneDX JSON inventory of detected components and versions. |
-| Grype | `grype-report.json` | Known vulnerabilities in packages from the application SBOM or a requested Docker image. When both are scanned, application package results may also appear in `grype-sbom-report.json`. |
-| Checkov | `checkov-report.json` | Policy check results for supported infrastructure definitions and Dockerfiles, including failed checks and affected resources or files. |
-| HTML dashboard | `security-dashboard.html` | Human-readable scanner results, severity, grouped findings and review dispositions. |
-| Consolidated summary | `security-summary.json` | Scanner statuses and reasons, finding counts by scanner and severity, and issues with available evidence and remediation guidance. |
+| Gitleaks | `gitleaks-report.json` | Detects exposed secrets, passwords and credentials. |
+| Semgrep | `semgrep-report.json` | Identifies security issues in source code. |
+| OWASP Dependency-Check | `dependency-check-report.json` | Identifies vulnerabilities in application dependencies. |
+| Syft | `syft-sbom.json` | Lists application software components and versions (SBOM). |
+| Grype | `grype-report.json` | Identifies vulnerabilities in application packages and Docker images. |
+| Checkov | `checkov-report.json` | Identifies security issues in infrastructure configurations and Dockerfiles. |
+| Security Dashboard | `security-dashboard.html` | Displays security findings in a readable format. |
+| Security Summary | `security-summary.json` | Provides consolidated scanner statuses, findings and remediation details. |
 
-Check each scanner's status first. A status of `success` means the scanner completed and can still have findings. A `skipped`, `unavailable`, or `failed` status explains why coverage is missing. A scanner may be skipped because it was outside the configured selection or because it had no applicable inputs. For example, Checkov needs supported infrastructure files or Dockerfiles, and Grype needs supported package inputs or a requested Docker image. Native OpenTofu files (`.tofu` and `.tofu.json`) do not enable Checkov coverage in this launcher.
+### Understanding Scanner Status
 
-Review the summary's `issues` for severity, affected files and lines, affected dependencies or components, and recommended remediation. Package findings may identify a component and version without a source line. Open the scanner report for additional evidence, then fix confirmed issues and rerun the scan.
-
-### How to interpret findings
-
-| Term | Meaning |
+| Status | Meaning |
 |---|---|
-| Critical / High | Prioritize investigation and remediation according to the security policy. |
-| Medium / Low | Review and address according to risk and policy. |
-| Unknown | Severity is not established; investigate rather than ignore. |
-| Unique findings | Grouped findings that help avoid counting repeated evidence as separate issues. |
-| Actionable findings | Findings requiring attention, including pending reviews. |
-| Pending review | A finding awaiting review or approval; it remains actionable. |
-| Confirmed false positive | A finding with verified approval; excluded from actionable counts, not erased from observed findings. |
+| Success | Scanner completed successfully. Findings may still exist. |
+| Skipped | Scanner was not selected or had no applicable inputs. |
+| Unavailable | Scanner or required prerequisites were unavailable. |
+| Failed | Scanner execution did not complete successfully. |
 
-**Illustrative example (not an actual scan result):** A dependency finding reports a HIGH severity vulnerability in a library used by the application. Identify the affected component and installed version, check the CVE and fixed version if available, update the dependency to a compatible fixed version, rebuild and test the application, then rerun the scan. For source-code findings, use the affected file and line number where available to locate and correct the issue.
+### Understanding Severity Levels
 
-Review all actionable findings, investigate missing scanner coverage, and escalate unresolved risks according to the security policy. Do not treat a suspected false positive as approved. A successful scan means execution completed; it does not mean the application is vulnerability-free.
+| Severity | Recommended Action |
+|---|---|
+| Critical | Prioritize immediate remediation. |
+| High | Investigate and fix as a high priority. |
+| Medium | Review and fix according to security policy. |
+| Low | Review and address according to risk. |
+| Unknown | Investigate to determine the security risk. |
+
+### Steps to Review and Fix Findings
+
+1. Open the security dashboard or JSON summary report.
+2. Review scanner statuses and vulnerability severity.
+3. Identify the affected file, dependency or component.
+4. Review the recommended remediation and fix the issue.
+5. Rebuild, test and rerun the security scan to verify the fix.
+
+### Example: Dependency Vulnerability
+
+If a report identifies a HIGH severity vulnerability in an application dependency, review the affected dependency, installed version and available CVE details. Update to a compatible fixed version, rebuild, test and rerun the security scan.
+
+**Note:** A successful scan does not mean the application is vulnerability-free. Review all actionable findings and escalate unresolved security risks according to the security policy.
+
