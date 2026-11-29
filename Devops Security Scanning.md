@@ -45,11 +45,19 @@ The `security-scan.properties` file allows developers to pass inputs without mod
 
 ### Steps to Configure
 
-1. Run `bash security-scan.sh` from the application root directory. The script automatically creates the properties file if it does not exist.
-2. Open `security-scan.properties` and update the required inputs.
-3. Save the file and run `bash security-scan.sh` again.
+**Step 1: Generate the Properties File**
 
-### Default Configuration
+Run the following command from your application root directory:
+
+```bash
+bash security-scan.sh
+```
+
+The script automatically creates `security-scan.properties` if it does not exist.
+
+**Step 2: Review the Default Configuration**
+
+Open the generated `security-scan.properties` file.
 
 ```properties
 PROJECT_ROOT=.
@@ -59,7 +67,11 @@ DOCKER_IMAGE=
 BUILD_IMAGE=false
 ```
 
-### Example 1: Custom Application and Output Paths
+**Step 3: Update the Required Inputs**
+
+Modify the properties based on your requirements.
+
+**Example 1: Custom Application and Output Paths**
 
 ```properties
 PROJECT_ROOT=/home/developer/payment-service
@@ -71,7 +83,7 @@ BUILD_IMAGE=false
 
 Replace the sample paths with your actual paths.
 
-### Example 2: Run Specific Scanners
+**Example 2: Run Specific Scanners**
 
 ```properties
 SCANNERS=gitleaks,semgrep
@@ -80,6 +92,16 @@ SCANNERS=gitleaks,semgrep
 **Available scanners:** `gitleaks`, `semgrep`, `dependency-check`, `syft`, `grype`, `checkov`.
 
 Use `SCANNERS=all` for all applicable scanners or specify individual scanners separated by commas.
+
+**Step 4: Execute the Security Scan**
+
+Save the properties file and run:
+
+```bash
+bash security-scan.sh
+```
+
+The script automatically reads the configured inputs from the properties file.
 
 ### Property Description
 
@@ -91,7 +113,6 @@ Use `SCANNERS=all` for all applicable scanners or specify individual scanners se
 | `DOCKER_IMAGE` | Existing local Docker image to scan. |
 | `BUILD_IMAGE` | Build and scan a Docker image. Leave `DOCKER_IMAGE` blank when enabled. |
 
-The script automatically reads the configured inputs from the properties file.
 
 ## 5. Explain the security reports
 
