@@ -43,8 +43,8 @@ After the scan, developers can open `reports/security-dashboard.html`, when gene
 
 The `security-scan.properties` file allows developers to pass inputs without modifying the scanning script.
 
-1. Create or update `security-scan.properties` in the application root directory where you run the script.
-2. Enter the following default values and modify them as required:
+1. Run `bash security-scan.sh` from the application root directory. On the first normal run, the script automatically creates `security-scan.properties` if it does not exist.
+2. Open the generated properties file and update the required input values. The default configuration is:
 
    ```properties
    PROJECT_ROOT=.
@@ -62,7 +62,7 @@ The `security-scan.properties` file allows developers to pass inputs without mod
 | `DOCKER_IMAGE` | Existing local Docker image to scan with Grype. | Blank |
 | `BUILD_IMAGE` | Build and scan a Docker image with Grype. Leave `DOCKER_IMAGE` blank when enabled. | `false` |
 
-3. Save the properties file and execute:
+3. Save the properties file and run the script again to apply the updated configuration:
 
    ```bash
    bash security-scan.sh
