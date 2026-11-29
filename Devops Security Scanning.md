@@ -164,17 +164,5 @@ Open `reports/security-dashboard.html`, when available, in a web browser to revi
 | Low | Review and address according to risk. |
 | Unknown | Investigate to determine the security risk. |
 
-### Steps to Review and Fix Findings
-
-1. Open the security dashboard or JSON summary report.
-2. Review scanner statuses and vulnerability severity.
-3. Identify the affected file, dependency or component.
-4. Review the recommended remediation and fix the issue.
-5. Rebuild, test and rerun the security scan to verify the fix.
-
-### Example: Dependency Vulnerability
-
-If a report identifies a HIGH severity vulnerability in an application dependency, review the affected dependency, installed version and available CVE details. Update to a compatible fixed version, rebuild, test and rerun the security scan.
-
-**Note:** A successful scan does not mean the application is vulnerability-free. Review all actionable findings and escalate unresolved security risks according to the security policy.
+**Note:** A successful scan indicates that the scanner completed execution. It does not mean the application is vulnerability-free.
 
