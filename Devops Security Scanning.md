@@ -39,45 +39,36 @@ After the scan, developers can open `reports/security-dashboard.html`, when gene
    bash security-scan.sh
    ```
 
-## 4. Properties file configuration
+## 4. Properties File Configuration
 
-Keep one `security-scan.properties` file in the application root where you start the launcher. For a custom application path, edit this same file in the directory from which you launch the scan. The launcher reads it at startup and resolves relative paths from the properties file's directory.
+The `security-scan.properties` file allows developers to pass inputs without modifying the scanning script.
 
-| Property | What it controls | Default |
-|---|---|---|
-| `PROJECT_ROOT` | Directory to scan. Use an absolute path or a path relative to the properties file. | `.`, the directory containing the properties file |
-| `OUTPUT_DIR` | Parent directory for private scan history and diagnostics. Choose a writable path outside the scanned application. The project JSON export still goes to the scanned application's `reports/` directory. | Blank, which uses `~/.accidion/reports/` with the default Accidion home |
-| `SCANNERS` | Scanner selection. Use `all` or a comma-separated list of `gitleaks`, `semgrep`, `dependency-check`, `syft`, `grype`, and `checkov`. Accidion can add Syft when Grype needs an application SBOM. | `all`, which runs applicable scanners |
-| `DOCKER_IMAGE` | Existing local Docker image to scan with Grype, such as `my-app:latest`. Include Grype in the selection or use `all`. | Blank, so no existing image is requested |
-| `BUILD_IMAGE` | Set to `true` to build an image locally and scan it with Grype. Accidion needs a root `Dockerfile` or exactly one discovered Dockerfile. Leave `DOCKER_IMAGE` blank when building. | `false` |
+1. Create or update `security-scan.properties` in the application root directory where you run the script.
+2. Enter the following default values and modify them as required:
 
-Choose one example, save the values in the same properties file, and run the same command for either example:
+   ```properties
+   PROJECT_ROOT=.
+   OUTPUT_DIR=
+   SCANNERS=all
+   DOCKER_IMAGE=
+   BUILD_IMAGE=false
+   ```
 
-```bash
-bash security-scan.sh
-```
+| Property | Description | Default |
+| --- | --- | --- |
+| `PROJECT_ROOT` | Application path to scan. Use `.` or an absolute path. | `.` |
+| `OUTPUT_DIR` | Writable private report and log output path outside the scanned application. | `~/.accidion/reports/` when blank |
+| `SCANNERS` | Use `all` or a comma-separated list of scanner names: `gitleaks`, `semgrep`, `dependency-check`, `syft`, `grype`, `checkov`. | `all` |
+| `DOCKER_IMAGE` | Existing local Docker image to scan with Grype. | Blank |
+| `BUILD_IMAGE` | Build and scan a Docker image with Grype. Leave `DOCKER_IMAGE` blank when enabled. | `false` |
 
-### Example 1: Scan the current application
+3. Save the properties file and execute:
 
-```properties
-PROJECT_ROOT=.
-OUTPUT_DIR=
-SCANNERS=all
-DOCKER_IMAGE=
-BUILD_IMAGE=false
-```
+   ```bash
+   bash security-scan.sh
+   ```
 
-### Example 2: Scan using custom application and output paths
-
-```properties
-PROJECT_ROOT=/home/developer/my-application
-OUTPUT_DIR=/home/developer/security-reports
-SCANNERS=all
-DOCKER_IMAGE=
-BUILD_IMAGE=false
-```
-
-The second example scans `/home/developer/my-application`, stores private scan history under `/home/developer/security-reports`, and exports application reports to `/home/developer/my-application/reports/`. Scanner selection and Docker options can be changed using the properties table above. The properties file is not executed separately.
+The script automatically reads the configured inputs. Application reports are exported to the scanned application's `reports/` directory. Relative paths are resolved from the properties file's directory.
 
 ## 5. Explain the security reports
 
