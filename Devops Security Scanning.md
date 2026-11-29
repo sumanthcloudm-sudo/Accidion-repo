@@ -81,7 +81,7 @@ Available scanners: `gitleaks`, `semgrep`, `dependency-check`, `syft`, `grype`, 
 | Property | Description |
 |---|---|
 | `PROJECT_ROOT` | Application path to scan. |
-| `OUTPUT_DIR` | Custom output path for detailed reports and logs. Leave blank to use the default location. |
+| `OUTPUT_DIR` | Optional custom report output path. |
 | `SCANNERS` | Select all or specific security scanners. |
 | `DOCKER_IMAGE` | Existing local Docker image to scan. |
 | `BUILD_IMAGE` | Build and scan a Docker image. Leave `DOCKER_IMAGE` blank when enabled. |
