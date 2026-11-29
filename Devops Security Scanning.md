@@ -29,22 +29,19 @@ Accidion DevSecOps Scanner Kit/
 
 After the scan, developers can open `reports/security-dashboard.html`, when generated, to review security findings, severity levels and recommended fixes.
 
-## 3. Steps to run the security scan
+## 3. Steps to Run the Security Scan
 
-1. Download `security-scan.sh`.
-2. Copy it into the application root directory.
-3. Open the terminal in the application root directory (for example, the Terminal window in IntelliJ IDEA).
-4. Execute:
+1. Copy `security-scan.sh` from the **Accidion DevSecOps Scanner Kit** folder and paste it into your application root directory.
+2. Open the terminal in your application root directory.
+3. Execute the following command:
 
    ```bash
    bash security-scan.sh
    ```
 
-5. Review the generated security reports. Start with `reports/security-dashboard.html` when available, or `reports/security-summary.json`.
+4. Once the scan is complete, open `reports/security-dashboard.html`, when available, to review security findings and recommended fixes. Alternatively, open `reports/security-summary.json`.
 
-Use Git Bash on Windows and Bash on Linux or macOS. The launcher recognizes x86-64 and ARM64. Individual scanner availability varies by platform and architecture.
-
-The launcher needs Python 3.10 or later and attempts to provision it if missing. Use a writable tool cache and private report directory outside the application, and allow network access for first-run tool and vulnerability database downloads. Dependency checks on Maven or Gradle projects may need a compatible JDK, the corresponding build tool or wrapper, and access to dependency repositories. Docker is optional. For image scans, the Docker CLI and a running, accessible Docker daemon are required.
+**Note:** Use Git Bash on Windows and Bash on Linux or macOS. The script attempts to install missing tools where supported.
 
 ## 4. Properties file configuration
 
