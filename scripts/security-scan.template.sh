@@ -216,7 +216,7 @@ parse_args "$@"
 
 if $help; then
   [[ -z ${ACCIDION_REQUIRED_SCANNERS:-} ]] || usage_error "Configured policy requires a full scan execution."
-  printf '%s\n' 'Usage: security-scan.sh [--project-path PATH] [--dry-run | --setup-only]' \
+  printf '%s\n' 'Usage: bash ./security-scan.sh [--project-path PATH] [--dry-run | --setup-only]' \
     '       [--config PATH] [--no-install] [--report-dir PATH] [--image IMAGE | --build-image] [--scanner NAME[,NAME...]] [--details] [--verbose]' \
     '  --scanner NAMES     Select all or comma-separated scanner names.' \
     '                      gitleaks, semgrep, dependency-check, syft, grype, checkov.' \
@@ -284,7 +284,7 @@ if [[ -n ${ACCIDION_REQUIRED_SCANNERS:-} ]]; then
   if $dry || $setup; then usage_error "Configured policy requires a full scan execution."; fi
   if [[ $scanner != all ]]; then
     IFS=, read -r -a required_scanners <<< "$ACCIDION_REQUIRED_SCANNERS"
-    for required in "${required_scanners[@]}"; do
+    for required in ${required_scanners[@]+"${required_scanners[@]}"}; do
       [[ ",$scanner," == *",$required,"* ]] ||
         usage_error "Scanner selection omits scanners required by ACCIDION_REQUIRED_SCANNERS."
     done
@@ -323,6 +323,10 @@ runner_project=$project
 runner_report=$report
 if [[ $system == windows ]]; then
   runner_project="$(cygpath -am -- "$project")"
+  if [[ -n ${JAVA_HOME:-} ]]; then
+    JAVA_HOME="$(cygpath -am -- "$JAVA_HOME")" || usage_error "Invalid JAVA_HOME path."
+    export JAVA_HOME
+  fi
   if [[ -n $report ]]; then runner_report="$(cygpath -am -- "$report")"; fi
 fi
 set -- "--project-path=$runner_project" "--scanner=$scanner"
@@ -360,7 +364,7 @@ if [[ $system == windows ]]; then launcher="$(cygpath -am -- "$launcher")"; fi
 
 if $dry && $embedded; then
   if ! find_python; then
-    printf 'Dry run (%s/%s): Python 3.10+ is missing. Project discovery needs Python.\n' "$system" "$arch"
+    printf 'Python: WARNING (dry run on %s/%s needs Python 3.10+ for project discovery)\n' "$system" "$arch"
     exit 0
   fi
   preview_payload "$@"
@@ -388,6 +392,12 @@ if $embedded; then
   temp_parent="${TMPDIR:-/tmp}"
   if [[ $system == windows ]]; then
     temp_parent="$(cygpath -au -- "$temp_parent")"
+    if [[ ${#temp_parent} -gt 115 && -n ${LOCALAPPDATA:-} ]]; then
+      short_temp="$(cygpath -au -- "$LOCALAPPDATA")"
+      if [[ ${#short_temp} -le 115 ]] && validate_output_path 'Toolkit temporary directory' "$short_temp" 2>/dev/null; then
+        temp_parent=$short_temp
+      fi
+    fi
   elif [[ $temp_parent != /* ]]; then
     temp_parent="$PWD/$temp_parent"
   fi
@@ -409,10 +419,17 @@ done
 
 if ! find_python; then
   if $dry; then
-    printf 'Dry run (%s/%s): Python 3.10+ is missing. Project discovery needs Python.\n' "$system" "$arch"
+    printf 'Python: WARNING (dry run on %s/%s needs Python 3.10+ for project discovery)\n' "$system" "$arch"
     exit 0
   fi
-  if ! $install; then printf 'Python 3.10+ is required; installation disabled.\n' >&2; exit 2; fi
+  if ! $install; then
+    printf 'Python: FAILED (Python 3.10+ is required; installation disabled)\n' >&2
+    exit 2
+  fi
+  python_log_dir="$(dirname -- "$kit_dir")"
+  validate_output_path 'Python installation log directory' "$python_log_dir"
+  python_install_log="$(mktemp "${python_log_dir%/}/accidion-python-install.XXXXXXXX")"
+  printf 'Python: INSTALLING (log: %s)\n' "$python_install_log"
   installer=()
 
   case "$system" in
@@ -437,28 +454,29 @@ if ! find_python; then
 
   if [[ ${installer[0]+set} ]] &&
      command -v "${installer[0]}" >/dev/null 2>&1; then
-    if "${installer[@]}"; then
+    printf 'Trying system package manager: %s\n' "${installer[0]}" >> "$python_install_log"
+    if "${installer[@]}" >> "$python_install_log" 2>&1; then
       hash -r
     fi
   fi
 
   if ! find_python; then
-    printf 'Trying user-level Python installation...\n' >&2
+    printf 'Trying user-level Python installation...\n' >> "$python_install_log"
 
     [[ -r "$kit_dir/python-bootstrap.sh" ]] ||
-      usage_error "Python bootstrap script is missing."
+      usage_error "Python: FAILED (bootstrap script is missing)."
 
     source "$kit_dir/python-bootstrap.sh"
 
     if [[ -z $managed_python_root ]]; then
-      usage_error "Automatic Python installation needs a writable UV_PYTHON_INSTALL_DIR outside the application."
+      usage_error "Python: FAILED (automatic installation needs a writable UV_PYTHON_INSTALL_DIR outside the application)."
     fi
     UV_PYTHON_INSTALL_DIR="$managed_python_root"
     if [[ $system == windows ]]; then
       UV_PYTHON_INSTALL_DIR="$(cygpath -am -- "$managed_python_root")"
     fi
     export UV_PYTHON_INSTALL_DIR
-    if managed_python="$(cd -- "$kit_dir" && bootstrap_managed_python)"; then
+    if managed_python="$(cd -- "$kit_dir" && bootstrap_managed_python 2>> "$python_install_log")"; then
       managed_python="${managed_python%$'\r'}"
 
       if [[ $system == windows ]]; then
@@ -468,10 +486,10 @@ if ! find_python; then
       if usable_python "$managed_python"; then
         python_cmd=("$managed_python")
       else
-        usage_error "Managed Python validation failed."
+        usage_error "Python: FAILED (managed Python validation failed)."
       fi
     else
-      usage_error "Automatic Python installation failed. Check network access and installation permissions."
+      usage_error "Python: FAILED (check network access and installation permissions)."
     fi
   fi
 

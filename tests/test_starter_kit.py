@@ -309,6 +309,7 @@ class StarterKitTests(unittest.TestCase):
                     [bash, "-c", 'cd -- "$1" || exit; shift; export PATH=./missing-bin ACCIDION_HOME=./home UV_PYTHON_INSTALL_DIR=./unused-python; '
                      'uname() { case "$1" in -s) echo Darwin ;; -m) echo x86_64 ;; esac; }; '
                      'dirname() { printf "%s\\n" "${2%/*}"; }; '
+                     'mktemp() { printf "%s\\n" "$PWD/python-install.log"; }; '
                      'brew() { echo "bootstrap attempted" >&2; return 1; }; '
                      'source kit/security-scan.sh "$@"',
                      "launcher-test", str(root), *arguments],
@@ -316,7 +317,10 @@ class StarterKitTests(unittest.TestCase):
                 )
 
             arguments = ("--project-path=./Application with spaces",)
-            self.assertIn("bootstrap attempted", launch(*arguments).stderr)
+            result = launch(*arguments)
+            self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
+            self.assertIn("Python: FAILED", result.stderr)
+            self.assertIn("bootstrap attempted", (root / "python-install.log").read_text())
             for extra, message in [
                 (("--dry-r",), "Unknown argument"),
                 (("--report-dir", "--no-install"), "requires a value"),
@@ -333,7 +337,7 @@ class StarterKitTests(unittest.TestCase):
                     self.assertNotIn("bootstrap attempted", result.stderr)
             preview = launch(*arguments, "--dry-run", "--no-install")
             self.assertEqual(preview.returncode, 0, preview.stderr)
-            self.assertRegex(preview.stdout, r"Python 3\.10[^\n]* is missing")
+            self.assertRegex(preview.stdout, r"Python: WARNING .*needs Python 3\.10\+ for project discovery")
             self.assertNotIn("bootstrap attempted", preview.stderr)
             setup = launch(*arguments, "--setup-only", "--no-install")
             self.assertEqual(setup.returncode, 2, setup.stderr)
@@ -469,7 +473,33 @@ public class Main {
     def mock_run(cmd, **kwargs):
         name = str(cmd[0])
         args = [str(x) for x in cmd]
-        if name in {"mvn", "gradle", "docker"}:
+        if name == "mvn":
+            pom = kwargs["cwd"] / "pom.xml"
+            model = next((arg.partition("=")[2] for arg in args if arg.startswith("-Doutput=")), None)
+            if kit.MAVEN_EFFECTIVE_POM in args:
+                shutil.copyfile(pom, model)
+            else:
+                graph_path = next(arg.partition("=")[2] for arg in args if arg.startswith("-DoutputFile="))
+                coordinates = {"groupId": "example", "artifactId": "fixture-app", "version": "1.0.0"}
+                for key, value in coordinates.items():
+                    graph_path = graph_path.replace("${project." + key + "}", value)
+                graph = Path(graph_path)
+                artifact = graph.parent / "test/test/1.0/test-1.0.jar"
+                artifact.parent.mkdir(parents=True)
+                artifact.touch()
+                kit.write_json(graph, {**coordinates, "children": [
+                    {"groupId": "test", "artifactId": "test", "version": "1.0",
+                     "scope": "compile", "type": "jar"},
+                ]})
+                print("[INFO] --- dependency:3.8.1:tree (default-cli) @ fixture-app ---", file=kwargs["log"])
+            return ""
+        if name == "gradle":
+            if "accidionDependencyPaths" in args:
+                destination = Path(next(arg.partition("=")[2] for arg in args
+                                        if arg.startswith("-PaccidionDependencyDirectory=")))
+                kit.write_json(destination.parent.parent / f"gradle-dependency-paths-{destination.name}.json", [])
+            return ""
+        if name == "docker":
             if "save" in args:
                 Path(args[args.index("-o") + 1]).touch()
             return ""
@@ -491,7 +521,8 @@ public class Main {
                                                "remediation": "Bind query parameters."}}}], "errors": []}
         elif name == "dependency-check":
             out = Path(args[args.index("--out") + 1]) / kit.REPORTS[name]
-            data = {"dependencies": [{"fileName": "test.jar", "packages": [{"id": "pkg:maven/test/test@1.0"}],
+            data = {"scanInfo": {"engineVersion": "12.2.2"},
+                    "dependencies": [{"fileName": "test.jar", "packages": [{"id": "pkg:maven/test/test@1.0"}],
                                       "vulnerabilities": [{"name": "CVE-2025-12345", "severity": "HIGH"}]}]}
         elif name == "syft":
             out = Path(args[-1].split("=", 1)[1])
@@ -515,7 +546,7 @@ public class Main {
     def test_external_project_and_report_pipeline_on_simulated_platforms(self):
         for system, arch in [("windows", "amd64"), ("macos", "arm64"),
                              ("macos", "amd64"), ("linux", "amd64")]:
-            with self.subTest(system=system, arch=arch), tempfile.TemporaryDirectory() as root:
+            with self.subTest(system=system, arch=arch), tempfile.TemporaryDirectory(dir=Path.home()) as root:
                 project = Path(root).resolve() / "external app"
                 self.populate(project)
                 discovered = kit.discover(project)
@@ -526,15 +557,17 @@ public class Main {
                 self.assertEqual(kit.build_roots(discovered, "gradle"), [project / "sidecar"])
                 calls = []
 
-                def ensure(installer, name, wrapper=None, cwd=None):
+                def ensure(installer, name, wrapper=None, cwd=None, *, on_install=None):
                     calls.append((name, wrapper))
                     installer.records[name] = {"status": "reused", "version": "123.4"}
                     return [name]
 
                 home = Path(root).resolve() / "kit-data"
                 with patch.dict(os.environ, {"ACCIDION_HOME": str(home), "ACCIDION_KIT_COMMIT": "1" * 40,
-                                             "ACCIDION_KIT_ARCHIVE_SHA256": "2" * 64}), \
+                                             "ACCIDION_KIT_ARCHIVE_SHA256": "2" * 64, "CI": "true",
+                                             "GRYPE_DB_CACHE_DIR": str(home / "grype-db")}), \
                      patch.object(kit.Installer, "ensure", ensure), \
+                     patch.object(kit.Installer, "ensure_dotnet", type(self).fake_dotnet), \
                      patch.object(kit, "run", side_effect=self.mock_run) as runner, \
                      patch.object(kit, "private_run_path", side_effect=lambda parent: self.fake_private(parent)), \
                      patch.object(kit, "refresh_windows_path"), \
@@ -544,11 +577,11 @@ public class Main {
                     self.assertFalse(home.exists())
                     runner.assert_not_called()
                     options = kit.args_for(["--project-path", str(project), "--setup-only"])
-                    self.assertEqual(kit.execute(options, system, arch), 0)
+                    self.assertEqual(kit.execute(options, system, arch), 0, terminal.getvalue())
                     self.assertFalse((project / "reports").exists())
                     runner.assert_not_called()
                     options = kit.args_for(["--project-path", str(project), "--build-image", "--details", "--verbose"])
-                    self.assertEqual(kit.execute(options, system, arch), 0)
+                    self.assertEqual(kit.execute(options, system, arch), 0, terminal.getvalue())
                 actual_order = [call.args[0][0] for call in runner.call_args_list
                                 if call.args[0][0] in kit.REPORTS]
                 self.assertEqual(actual_order, ["gitleaks", "semgrep", "dependency-check",
@@ -558,7 +591,12 @@ public class Main {
                 for filename in kit.GENERATED_JSON:
                     self.assertEqual((project / "reports" / filename).read_bytes(), (reports / filename).read_bytes())
                 self.assertEqual(set(p.name for p in reports.glob("*.json")),
-                                 set(kit.REPORTS.values()) | {"security-summary.json", "grype-sbom-report.json"})
+                                 set(kit.REPORTS.values()) | {"security-summary.json", "grype-sbom-report.json",
+                                                              "maven-dependency-tree-0.json"})
+                tree = json.loads((reports / "maven-dependency-tree-0.json").read_text())
+                self.assertEqual((tree["artifactId"], tree["children"][0]["artifactId"]), ("fixture-app", "test"))
+                self.assertEqual((project / "reports" / kit.DASHBOARD).read_bytes(),
+                                 (reports / kit.DASHBOARD).read_bytes())
                 summary = json.loads((reports / "security-summary.json").read_text())
                 self.assertEqual(summary["applicationName"], "External Java App")
                 self.assertEqual(summary["kitCommit"], "1" * 40)
@@ -582,11 +620,14 @@ public class Main {
                                  summary["findingsByScanner"])
                 self.assertEqual((issues[6]["start_line"], issues[6]["end_line"]), (12, 14))
                 self.assertEqual(issues[6]["cwe_id"], ["CWE-89"])
-                self.assertEqual(issues[6]["severity"], "ERROR")
+                self.assertEqual(issues[6]["severity"], "HIGH")
+                native_semgrep = json.loads((reports / "semgrep-report.json").read_text(encoding="utf-8"))
+                self.assertEqual(native_semgrep["results"][0]["extra"]["severity"], "ERROR")
                 self.assertEqual(issues[6]["security_impact"], "The query can be altered.")
                 self.assertEqual(issues[6]["recommended_remediation"], "Bind query parameters.")
                 self.assertEqual(issues[7]["installed_version"], "1.0")
-                self.assertEqual(issues[7]["affected_filename"], "test.jar")
+                self.assertEqual(issues[7]["scanner_artifact_name"], "test.jar")
+                self.assertIsNone(issues[7]["affected_filename"])
                 self.assertIsNone(issues[7]["relative_file_path"])
                 self.assertIsNone(issues[7]["fixed_version"])
                 self.assertIn("fixed_version", issues[7]["evidence_limitations"])
@@ -605,7 +646,7 @@ public class Main {
                 self.assertIn("Scanner execution: completed", output)
                 self.assertIn("Security validation: findings require review", output)
                 self.assertIn("CRITICAL 2 | HIGH 2 | MEDIUM 0 | LOW 0 | UNKNOWN 7", output)
-                self.assertRegex(output, r"Reported severity +Semgrep ERROR")
+                self.assertRegex(output, r"Report finding #7 \| Semgrep \| HIGH")
                 self.assertRegex(output, r"Application +External Java App")
                 self.assertIn(str(project), output)
                 self.assertRegex(output, r"Operating system +(?:Windows|Linux|macOS) \(")
@@ -639,6 +680,12 @@ public class Main {
                 self.assertTrue(all((len(cmd) == 1) == (system == "windows") for cmd in wrappers))
 
     @staticmethod
+    def fake_dotnet(installer, _dependency_check, _scratch, _on_install):
+        # Scanner fixtures don't provision a host runtime for a simulated platform.
+        installer.records["dotnet"] = {"status": "reused", "version": "8.0.0"}
+        return None, {}
+
+    @staticmethod
     def fake_private(parent):
         parent.mkdir(parents=True, exist_ok=True)
         path = parent / str(len(list(parent.iterdir())))
@@ -646,7 +693,7 @@ public class Main {
         return path
 
     def test_vulnerability_caches_persist_across_separate_runs(self):
-        with tempfile.TemporaryDirectory() as root:
+        with tempfile.TemporaryDirectory(dir=Path.home()) as root:
             home = Path(root).resolve() / "data"
             project = Path(root) / "app"
             self.populate(project)
@@ -667,8 +714,9 @@ public class Main {
                     marker.touch()
                 return self.mock_run(args, **kwargs)
 
-            with patch.dict(os.environ, {"ACCIDION_HOME": str(home), "GRYPE_DB_CACHE_DIR": ""}), \
+            with patch.dict(os.environ, {"ACCIDION_HOME": str(home), "GRYPE_DB_CACHE_DIR": str(home / "grype-db"), "CI": "true"}), \
                  patch.object(kit.Installer, "ensure", ensure), \
+                 patch.object(kit.Installer, "ensure_dotnet", type(self).fake_dotnet), \
                  patch.object(kit, "run", side_effect=mock_run), \
                  patch.object(kit, "refresh_windows_path"), \
                  patch.object(kit, "private_run_path", side_effect=self.fake_private), \
@@ -685,7 +733,7 @@ public class Main {
                                  {"dependency-check": bool(index), "grype": bool(index)})
 
     def test_large_maven_scan_shares_index_and_declaration_cache(self):
-        with tempfile.TemporaryDirectory() as root:
+        with tempfile.TemporaryDirectory(dir=Path.home()) as root:
             home = Path(root) / "data"
             project = Path(root).resolve() / "app"
             self.populate(project)
@@ -711,7 +759,7 @@ public class Main {
             def node(artifact, version="1.0", children=()):
                 return dict(groupId="test", artifactId=artifact, version=version, children=list(children))
 
-            def resolve(_project, builds, deps, _log, _diagnostic, *, timeout=3600):
+            def resolve(_project, builds, deps, _log, _diagnostic, *, timeout=3600, env=None):
                 for number, (family, _, _) in enumerate(builds):
                     if family != "maven":
                         continue
@@ -725,6 +773,7 @@ public class Main {
                         children.append(node("parent", children=[bridge]))
                     tree = node(f"module-{number}", children=children)
                     (target / "maven-dependency-tree.json").write_text(json.dumps(previous) + json.dumps(tree))
+                return set()
 
             def ensure(installer, name, **kwargs):
                 installer.records[name] = {"status": "reused", "version": "123.4"}
@@ -735,7 +784,7 @@ public class Main {
                     out = Path(args[args.index("--out") + 1]) / kit.REPORTS["dependency-check"]
                     package = {"id": "pkg:maven/test/test@1.0"}
                     vulnerability = {"name": "CVE-2025-12345", "severity": "HIGH"}
-                    kit.write_json(out, {"dependencies": [
+                    kit.write_json(out, {"scanInfo": {"engineVersion": "12.2.2"}, "dependencies": [
                         {"fileName": "test.jar", "packages": [package], "vulnerabilities": [vulnerability]}
                     ] * finding_count})
                 elif args[0] == "grype":
@@ -748,12 +797,13 @@ public class Main {
                 else:
                     return self.mock_run(args, **kwargs)
 
-            with patch.dict(os.environ, {"ACCIDION_HOME": str(home), "GRYPE_DB_CACHE_DIR": ""}), \
+            with patch.dict(os.environ, {"ACCIDION_HOME": str(home), "GRYPE_DB_CACHE_DIR": str(home / "grype-db"), "CI": "true"}), \
                  patch.object(kit.Installer, "ensure", ensure), \
+                 patch.object(kit.Installer, "ensure_dotnet", type(self).fake_dotnet), \
                  patch.object(kit, "run", side_effect=scanner), \
                  patch.object(kit, "resolve_dependencies", side_effect=resolve), \
                  patch.object(kit, "maven_trees", wraps=kit.maven_trees) as load_trees, \
-                 patch.object(kit, "index_maven_dependencies", wraps=kit.index_maven_dependencies) as index_trees, \
+                 patch.object(kit, "dependency_contexts", wraps=kit.dependency_contexts) as index_trees, \
                  patch.object(kit, "find_maven_declaration", wraps=kit.find_maven_declaration) as declare, \
                  patch.object(kit, "refresh_windows_path"), \
                  patch.object(kit, "private_run_path", side_effect=self.fake_private), \
@@ -763,7 +813,7 @@ public class Main {
                     # Move the declaration between runs to verify that cached line numbers expire.
                     if run:
                         pom.write_text("\n" + pom.read_text())
-                    self.assertEqual(kit.execute(options, "linux", "amd64"), 0)
+                    self.assertEqual(kit.execute(options, "linux", "amd64"), 0, terminal.getvalue())
                     summary_path = home / "reports" / "app" / str(run) / "security-summary.json"
                     summary = json.loads(summary_path.read_text(encoding="utf-8"))
                     self.assertEqual(set(summary["scanners"]), set(kit.REPORTS))
@@ -785,22 +835,21 @@ public class Main {
                             self.assertEqual(issue["dependency_type"], "Transitive")
                             self.assertEqual(issue["parent_dependency"], "test:bridge")
                             self.assertEqual(issue["direct_dependency"], "test:parent")
-                            self.assertEqual(issue["direct_dependency_source_file"], "module-00/pom.xml")
-                            self.assertEqual(issue["direct_dependency_start_line"], parent_line + run)
-                            self.assertEqual(issue["direct_dependency_end_line"], parent_line + run)
-                            self.assertIn("Review and update test:parent", issue["dependency_remediation"])
+                            self.assertEqual(issue["source_file"], "module-00/pom.xml")
+                            self.assertEqual(issue["start_line"], parent_line + run)
+                            self.assertEqual(issue["end_line"], parent_line + run)
+                            self.assertEqual(issue["dependency_paths"][0]["declaration"],
+                                             f"module-00/pom.xml:{parent_line + run}")
                     self.assertEqual(load_trees.call_count, 24 * (run + 1))
                     self.assertEqual(index_trees.call_count, run + 1)
-                    for component in ("test:test", "test:parent"):
-                        # Global lookups include both a miss for the vulnerable transitive
-                        # dependency and a hit for its direct ancestor.
-                        self.assertEqual(sum(call.args == (project, component, "1.0")
-                                             and "declaration_pom" not in call.kwargs
-                                             for call in declare.call_args_list), run + 1)
+                    # The module declaration is resolved once per scan, not once per finding.
+                    self.assertEqual(sum(call.args == (project, "test:parent", "1.0")
+                                         and call.kwargs == {"declaration_pom": pom}
+                                         for call in declare.call_args_list), run + 1)
             rendered = terminal.getvalue()
             scanner_stages = [rendered.index(f"OWASP Dependency-Check | {message}") for message in (
                 "Loading dependency-check-report.json", "Sanitizing dependency-check-report.json",
-                "Normalizing 1001 findings", "Enriching Maven dependency evidence", "Processed 1000/1001 findings",
+                "Normalizing 1001 findings", "Enriching dependency evidence during normalization", "Processed 1000/1001 findings",
             )]
             self.assertEqual(scanner_stages, sorted(scanner_stages))
             self.assertIn("Grype | Processed 1000/1001 findings", rendered)
@@ -811,20 +860,26 @@ public class Main {
         parent = {"groupId": "test", "artifactId": "parent", "version": "2", "children": [leaf]}
         root = {"groupId": "test", "artifactId": "first", "version": "1", "children": [leaf, parent, parent]}
         other = dict(root, artifactId="second", children=[parent, dict(leaf, version="2")])
-        index = kit.index_maven_dependencies([root, other, root])
-        issue = {"maven_coordinate": "test:leaf:1", "installed_version": "1"}
-        kit.enrich_maven_finding(issue, Path.cwd(), index)
-        self.assertEqual(issue["dependency_type"], "Direct and Transitive")
-        self.assertEqual(issue["dependency_chains"], [
-            "test:first:1 -> test:leaf:1",
-            "test:first:1 -> test:parent:2 -> test:leaf:1",
-            "test:second:1 -> test:parent:2 -> test:leaf:1",
-        ])
-        self.assertNotIn("direct_dependency", issue)
-        other_version = {"affected_dependency": "test:leaf", "installed_version": "2"}
-        kit.enrich_maven_finding(other_version, Path.cwd(), index)
-        self.assertEqual(other_version["dependency_type"], "Direct")
-        self.assertEqual(other_version["dependency_chains"], ["test:second:1 -> test:leaf:2"])
+        with tempfile.TemporaryDirectory() as directory:
+            project = Path(directory).resolve()
+            deps = project / "dependencies"
+            target = deps / "0"
+            target.mkdir(parents=True)
+            (target / "maven-dependency-tree.json").write_text(json.dumps([root, other, root]), encoding="utf-8")
+            paths = kit.dependency_contexts(project, [("maven", project, ["mvn"])], deps, self.fail, [])
+            issue = findings.new_issue("dependency-check", maven_coordinate="test:leaf:1", installed_version="1")
+            kit.enrich_dependency_finding(issue, {}, paths, deps, "sbom")
+            self.assertEqual(issue["dependency_type"], "Direct / Transitive")
+            self.assertEqual(issue["dependency_chains"], [
+                "test:first:1 -> test:leaf:1",
+                "test:first:1 -> test:parent:2 -> test:leaf:1",
+                "test:second:1 -> test:parent:2 -> test:leaf:1",
+            ])
+            self.assertNotIn("direct_dependency", issue)
+            other_version = findings.new_issue("dependency-check", affected_dependency="test:leaf", installed_version="2")
+            kit.enrich_dependency_finding(other_version, {"package": "pkg:maven/test/leaf@2"}, paths, deps, "sbom")
+            self.assertEqual(other_version["dependency_type"], "Direct")
+            self.assertEqual(other_version["dependency_chains"], ["test:second:1 -> test:leaf:2"])
 
     def test_application_report_directory_is_safe(self):
         self.assertEqual(kit.report_application_directory("..\\CON"), "app-con")
@@ -839,10 +894,12 @@ public class Main {
             outside.mkdir()
             protected = outside / "security-summary.json"
             protected.write_text("developer file")
-            try:
+            if os.name == "nt":
+                # Junctions exercise the same report-export guard without requiring symlink privileges.
+                subprocess.run([os.environ["COMSPEC"], "/d", "/c", "mklink", "/J",
+                                str(app / "reports"), str(outside)], check=True, capture_output=True)
+            else:
                 (app / "reports").symlink_to(outside, target_is_directory=True)
-            except OSError as error:
-                self.skipTest(f"Directory symlinks unavailable: {error}")
             with patch.dict(os.environ, {"ACCIDION_HOME": str(root / "home")}), \
                  self.assertRaisesRegex(ValueError, "Project report export.*Unsafe report path"):
                 kit.execute(kit.args_for(["--project-path", str(app)]), *kit.detect())
@@ -883,7 +940,7 @@ public class Main {
             self.assertIn("Project report export failed: publisher denied", errors.getvalue())
 
     def test_failed_scanner_does_not_prevent_other_applicable_scans(self):
-        with tempfile.TemporaryDirectory() as root:
+        with tempfile.TemporaryDirectory(dir=Path.home()) as root:
             project = Path(root) / "app"
             project.mkdir()
             (project / "App.java").touch()
@@ -900,7 +957,8 @@ public class Main {
                 return self.mock_run(args, **kwargs)
 
             actual_normalizer = kit.NORMALIZE["gitleaks"]
-            with patch.dict(os.environ, {"ACCIDION_HOME": str(home)}), \
+            with patch.dict(os.environ, {"ACCIDION_HOME": str(home), "CI": "true",
+                                        "GRYPE_DB_CACHE_DIR": str(home / "grype-db")}), \
                  patch.dict(kit.NORMALIZE, {"gitleaks": lambda report, folder: actual_normalizer(report[:-1], folder)}), \
                  patch.object(kit.Installer, "ensure", ensure), \
                  patch.object(kit, "run", side_effect=mock_run), \
@@ -935,7 +993,7 @@ public class Main {
             ghsa = "GHSA-abcd-1234-efgh"
             package = "pkg:maven/example/library@1.0"
             pom = project / "pom.xml"
-            pom.write_text("""<project>
+            pom.write_text("""<project><groupId>example</groupId><artifactId>app</artifactId>
     <dependencies>
         <dependency>
             <groupId>example</groupId><artifactId>library</artifactId><version>1.0</version>
@@ -964,15 +1022,22 @@ public class Main {
             rows = [*findings.dependency_issues(owasp, project, terminal=True),
                     *findings.grype_issues(grype, project, terminal=True)]
             metadata = [row.pop("_terminal") for row in rows]
-            for index, row in enumerate(rows, 1):
+            deps = project / "dependencies"
+            graph = deps / "0" / "maven-dependency-tree.json"
+            graph.parent.mkdir(parents=True)
+            kit.write_json(graph, {"groupId": "example", "artifactId": "app", "version": "1.0",
+                                  "children": [{"groupId": "example", "artifactId": "library", "version": "1.0"}]})
+            paths = kit.dependency_contexts(project, [("maven", project, ["mvn"])], deps, self.fail, [pom])
+            for index, (row, evidence) in enumerate(zip(rows, metadata, strict=True), 1):
                 row["issue_number"] = index
+                kit.enrich_dependency_finding(row, evidence, paths, deps, "sbom")
             groups, counts = findings.terminal_groups(rows, metadata)
             self.assertEqual(len(groups), 5)
             self.assertEqual(counts, {"CRITICAL": 1, "HIGH": 3, "MEDIUM": 1, "LOW": 1})
             self.assertEqual(sum(len(evidence) for _, group in groups for evidence, _ in group), 7)
             self.assertEqual(groups[0][1][0][1], {cve, ghsa.upper()})
             output = []
-            _, review = findings.terminal_summary(rows, metadata, project, {}, output.append)
+            _, review = findings.terminal_summary(rows, metadata, project, output.append)
             self.assertEqual((review["groups"], review["dependency"]), (5, 6))
             rendered = "\n".join(output)
             self.assertRegex(rendered, r"Source file +pom\.xml")
@@ -980,7 +1045,8 @@ public class Main {
             self.assertRegex(rendered, r"Dependency type +Direct")
             self.assertIn(cve, rendered)
             self.assertNotIn(ghsa, rendered)
-            self.assertNotIn("Reported fixed versions", rendered)
+            self.assertRegex(rendered, r"Reported fixes +1\.2, 2\.0")
+            self.assertNotIn("Reported fixed versions:", rendered)
             self.assertIn("Confirm the resolved version against each advisory", rendered)
             self.assertNotIn("Related issue", rendered)
             owasp, grype = rendered.split("=== Grype - Package Vulnerability Scanning ===")
@@ -989,7 +1055,7 @@ public class Main {
             self.assertRegex(grype, r"Scanner +Grype")
             self.assertEqual(rendered.count("Issue name          Vulnerable package: example:library\n"), 3)
             output.clear()
-            findings.terminal_summary(rows, metadata, project, {}, output.append, details=True)
+            findings.terminal_summary(rows, metadata, project, output.append, details=True)
             detail = "\n".join(output)
             self.assertIn(cve, detail)
             self.assertIn(ghsa.upper(), detail)
@@ -1004,7 +1070,7 @@ public class Main {
             project = root / "app"
             project.mkdir()
             pom = project / "pom.xml"
-            pom.write_text("""<project>
+            pom.write_text("""<project><groupId>example</groupId><artifactId>app</artifactId>
     <dependencies>
         <dependency><groupId>example</groupId><artifactId>starter</artifactId></dependency>
     </dependencies>
@@ -1025,8 +1091,9 @@ public class Main {
                 encoding="utf-8",
             )
             (root / "gradle-dependency-paths-1.json").write_text(json.dumps([{
-                "component": "example:library", "version": "1.0", "kind": "Transitive",
-                "source": "build.gradle", "direct": "example:gradle-starter", "directVersion": "2.1",
+                "chain": [[":", None], ["example:gradle-starter", "2.1"], ["example:library", "1.0"]],
+                "source": "build.gradle", "requested": "example:gradle-starter",
+                "configuration": "runtimeClasspath", "projectIndex": 0,
             }]), encoding="utf-8")
             paths = kit.dependency_contexts(
                 project, [("maven", project, ["mvn"]), ("gradle", project, ["gradle"])],
@@ -1035,8 +1102,9 @@ public class Main {
             output = []
             issue = findings.new_issue("dependency-check", affected_dependency="example:library",
                                        installed_version="1.0")
-            findings.terminal_summary([issue], [{"package": "pkg:maven/example/library@1.0"}],
-                                      project, paths, output.append)
+            evidence = {"package": "pkg:maven/example/library@1.0"}
+            kit.enrich_dependency_finding(issue, evidence, paths, deps, "sbom")
+            findings.terminal_summary([issue], [evidence], project, output.append)
             rendered = "\n".join(output)
             self.assertRegex(rendered, r"Dependency type +Direct / Transitive")
             self.assertRegex(rendered, r"Source file +pom\.xml")
@@ -1072,7 +1140,7 @@ public class Main {
             for number, row in enumerate(rows, 1):
                 row["issue_number"] = number
             output = []
-            findings.terminal_summary(rows, metadata, project, {}, output.append)
+            findings.terminal_summary(rows, metadata, project, output.append)
             rendered = "\n".join(output)
             self.assertEqual(rendered.count("Issue name          Vulnerable package: example:library-0"), 1)
             self.assertEqual(rendered.count("Hardcoded authentication token"), 2)
@@ -1086,7 +1154,7 @@ public class Main {
             self.assertRegex(rendered, r"Severity +UNKNOWN")
             self.assertIn("CVE-2025-11111", rendered)
             output.clear()
-            findings.terminal_summary(rows, metadata, project, {}, output.append, details=True)
+            findings.terminal_summary(rows, metadata, project, output.append, details=True)
             self.assertIn("Related advisories: CVE-2025-11111", "\n".join(output))
 
     def test_technology_specific_issue_guidance(self):
@@ -1103,7 +1171,7 @@ public class Main {
                                rule_id="hardcoded-token"),
         ]
         output = []
-        findings.terminal_summary(rows, [{} for _ in rows], Path.cwd(), {}, output.append)
+        findings.terminal_summary(rows, [{} for _ in rows], Path.cwd(), output.append)
         text = "\n".join(output)
         java, sql = text.split("Unsafe dynamic SQL", 1)
         self.assertIn("JDBC PreparedStatement", java)
@@ -1129,7 +1197,7 @@ public class Main {
                                  "aliases": [f"CVE-2025-1000{number}"]} if dependency else {})
         output = []
         _, review = findings.terminal_summary(
-            rows, metadata, Path.cwd(), {}, output.append, details=True)
+            rows, metadata, Path.cwd(), output.append, details=True)
         self.assertEqual((review["groups"], review["dependency"] + review["source"]), (8, 8))
         rendered = "\n".join(output)
         for key, title in findings.SCANNER_SECTIONS:
@@ -1196,7 +1264,7 @@ public class Main {
         rows = list(findings.grype_issues(report, Path.cwd(), terminal=True))
         evidence = [row.pop("_terminal") for row in rows]
         output = []
-        findings.terminal_summary(rows, evidence, Path.cwd(), {}, output.append)
+        findings.terminal_summary(rows, evidence, Path.cwd(), output.append)
         rendered = "\n".join(output)
         self.assertIn("Authentication bypass in library", rendered)
         self.assertEqual(rendered.count("An attacker can bypass authentication."), 1)
@@ -1206,7 +1274,7 @@ public class Main {
         for status in ("1 fix reported", "1 reported unfixed", "1 availability unknown"):
             self.assertIn(status, rendered)
         output.clear()
-        findings.terminal_summary(rows, evidence, Path.cwd(), {}, output.append, details=True)
+        findings.terminal_summary(rows, evidence, Path.cwd(), output.append, details=True)
         self.assertIn(long_detail.strip(), "\n".join(output))
         self.assertIn("Reported fix state: not-fixed", "\n".join(output))
 
@@ -1240,7 +1308,7 @@ public class Main {
                 self.assertEqual(cmd[0], "gitleaks")
                 Path(cmd[cmd.index("--report-path") + 1]).write_text("[]", encoding="utf-8")
 
-            with patch.dict(os.environ, {"ACCIDION_HOME": str(root / "data")}), \
+            with patch.dict(os.environ, {"ACCIDION_HOME": str(root / "data"), "CI": "true"}), \
                  patch.object(kit.Installer, "ensure", ensure), \
                  patch.object(kit, "run", side_effect=empty_report), \
                  patch.object(kit, "refresh_windows_path"), \

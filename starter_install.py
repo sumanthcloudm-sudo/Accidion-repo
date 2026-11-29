@@ -1,5 +1,6 @@
 """Platform adapters and verified, user-local tool provisioning."""
 import hashlib
+import io
 import json
 import os
 import platform
@@ -56,7 +57,7 @@ SEMGREP_INTEL_WHEEL = (
 LINUX_JDK = "21.0.11+10"
 BOOTSTRAP_PIP = "25.3"
 MINIMUM = {
-    "git": (2, 30), "java": (11,), "mvn": (3, 6), "gradle": (7,),
+    "git": (2, 30), "java": (11,), "mvn": (3, 6, 3), "gradle": (7,),
     "docker": (20, 10), "gitleaks": (8, 19), "syft": (1, 55),
     "grype": (0, 121), "semgrep": (1, 150), "checkov": (3, 2),
     "dependency-check": (12, 1),
@@ -90,7 +91,16 @@ class CommandTimeout(RuntimeError):
     pass
 
 
-def run(args, *, cwd=None, capture=False, log=None, timeout=3600, accepted=(0,), env=None):
+PROGRESS_INTERVAL = 30
+
+
+def command_progress(label, status, elapsed, timeout):
+    name, separator, phase = label.partition(" | ")
+    message = f"[{name}] {status} | Elapsed: {elapsed}s | Timeout: {timeout}s"
+    return message + separator + phase
+
+
+def run(args, *, cwd=None, capture=False, log=None, timeout=3600, accepted=(0,), env=None, progress=None):
     args = [str(arg) for arg in args]
     if os.name == "nt":
         args[0] = shutil.which(args[0]) or args[0]
@@ -101,16 +111,22 @@ def run(args, *, cwd=None, capture=False, log=None, timeout=3600, accepted=(0,),
             args = f'"{os.environ["COMSPEC"]}" /d /v:off /s /c "{quoted}"'
     finished = threading.Event()
 
+    started = time.monotonic()
+
+    def report(status):
+        print(command_progress(progress, status, int(time.monotonic() - started), timeout),
+              file=sys.stderr, flush=True)
+
     def heartbeat():
-        started = time.monotonic()
-        while not finished.wait(30):
-            elapsed = int(time.monotonic() - started)
-            print(f"  Operation still running | Elapsed: {elapsed}s", file=sys.stderr, flush=True)
+        while not finished.wait(PROGRESS_INTERVAL):
+            report("Running")
 
     worker = None
-    if not capture and log is not None:
+    if progress:
+        report("Running")
         worker = threading.Thread(target=heartbeat, daemon=True)
         worker.start()
+    status = "Failed"
     try:
         with subprocess.Popen(
             args, cwd=cwd, env=env, stdin=subprocess.DEVNULL, text=True,
@@ -124,7 +140,9 @@ def run(args, *, cwd=None, capture=False, log=None, timeout=3600, accepted=(0,),
                 stop_process_tree(process, job)
                 process.communicate()
                 if isinstance(error, KeyboardInterrupt):
+                    status = "Interrupted"
                     raise
+                status = "Timed out"
                 raise CommandTimeout(f"Command exceeded the {timeout}-second timeout") from error
             finally:
                 if job:
@@ -134,11 +152,13 @@ def run(args, *, cwd=None, capture=False, log=None, timeout=3600, accepted=(0,),
                 if capture and log is not None:
                     print(output, file=log, flush=True)
                 raise RuntimeError(f"Command exited with status {process.returncode}")
+        status = "Completed"
         return output or ""
     finally:
         finished.set()
         if worker is not None:
             worker.join()
+            report(status)
 
 
 def windows_process_job(process):
@@ -370,6 +390,171 @@ class Installer:
         self.scratch_env = {}
         self.semgrep_env = {}
 
+    def ensure_dotnet(self, dependency_check, scratch, on_install):
+        status = "unavailable"
+        managed = self.cache / f"dotnet-8-{self.system}-{self.arch}"
+        name = "dotnet.exe" if self.system == "windows" else "dotnet"
+        try:
+            if managed.is_symlink():
+                raise RuntimeError("Refusing a symlinked .NET cache")
+            library = Path(dependency_check[0]).resolve().parent.parent / "lib"
+            helper = None
+            for jar in sorted(library.glob("dependency-check-core-*.jar")):
+                with zipfile.ZipFile(jar) as source:
+                    if "GrokAssembly.zip" not in source.namelist():
+                        continue
+                    with zipfile.ZipFile(io.BytesIO(source.read("GrokAssembly.zip"))) as archive:
+                        for member in archive.infolist():
+                            if not member.is_dir():
+                                with archive.open(member) as stream:
+                                    copy_member(scratch, member.filename, stream)
+                    helper = scratch / "GrokAssembly.dll"
+                    break
+
+            def probe(executable, native_env):
+                env = {**os.environ, **self.scratch_env, **native_env}
+                output = run([executable, "--list-runtimes"], capture=True, log=self.log, timeout=30, env=env)
+                versions = re.findall(r"(?m)^Microsoft\.NETCore\.App (8\.0\.\d+) \[", output)
+                if not versions:
+                    raise RuntimeError("The .NET 8 runtime is missing")
+                if helper is not None:
+                    result = subprocess.run(
+                        [str(executable), str(helper), str(helper)], env=env, stdin=subprocess.DEVNULL,
+                        capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=30,
+                    )
+                    if result.returncode or "<assembly>" not in result.stdout or "<error>" in result.stdout:
+                        raise RuntimeError(result.stderr.strip() or "The OWASP assembly helper failed")
+                return max(versions, key=lambda value: tuple(map(int, value.split("."))))
+
+            roots = [Path.home() / ".dotnet", managed]
+            if self.system == "windows":
+                roots.extend(Path(os.environ[key]) / "dotnet" for key in ("ProgramW6432", "ProgramFiles")
+                             if os.environ.get(key))
+            elif self.system == "macos":
+                roots.append(Path("/usr/local/share/dotnet"))
+            else:
+                roots.extend((Path("/usr/share/dotnet"), Path("/usr/lib/dotnet")))
+            candidates = [root / name for root in roots]
+            if found := shutil.which("dotnet"):
+                candidates.insert(0, Path(found))
+            if configured := os.environ.get("DOTNET_ROOT"):
+                candidates.insert(0, Path(configured).expanduser() / name)
+
+            native_env = self.dotnet_icu_environment()
+            last_error = None
+            needs_icu = []
+            for executable in dict.fromkeys(candidates):
+                if not executable.is_file():
+                    continue
+                try:
+                    version = probe(executable, native_env)
+                except (OSError, RuntimeError, subprocess.SubprocessError) as error:
+                    last_error = error
+                    if "valid ICU package" in str(error):
+                        needs_icu.append(executable)
+                    continue
+                self.records["dotnet"] = {"status": "reused", "version": version}
+                return executable.absolute(), native_env
+
+            if not self.allow:
+                raise RuntimeError(f"A working .NET 8 runtime is unavailable with --no-install. {last_error or ''}".strip())
+            status = "installation_failed"
+            on_install()
+            if needs_icu:
+                executable = needs_icu[0]
+                self.install_dotnet_icu()
+            else:
+                executable = managed / name
+                if not executable.is_file():
+                    self.install_dotnet_runtime(managed)
+                try:
+                    probe(executable, native_env)
+                except RuntimeError as error:
+                    if "valid ICU package" not in str(error):
+                        raise
+                    self.install_dotnet_icu()
+            native_env = self.dotnet_icu_environment()
+            version = probe(executable, native_env)
+            self.records["dotnet"] = {"status": "installed", "version": version}
+            return executable.absolute(), native_env
+        except (OSError, ValueError, KeyError, StopIteration, RuntimeError,
+                subprocess.SubprocessError, zipfile.BadZipFile) as error:
+            self.records["dotnet"] = {"status": status, "reason": str(error)}
+            return None, {}
+
+    def install_dotnet_runtime(self, destination):
+        system = {"windows": "win", "macos": "osx", "linux": "linux"}[self.system]
+        arch = {"amd64": "x64", "arm64": "arm64"}[self.arch]
+        rid = f"{system}-{arch}"
+        metadata = json.loads(fetch("https://dotnetcli.blob.core.windows.net/dotnet/release-metadata/8.0/releases.json"))
+        version = metadata["latest-runtime"]
+        if not re.fullmatch(r"8\.0\.\d+", version):
+            raise RuntimeError("Microsoft release metadata did not provide a stable .NET 8 runtime")
+        runtime = next(release["runtime"] for release in metadata["releases"]
+                       if release["runtime"]["version"] == version)
+        extension = ".zip" if self.system == "windows" else ".tar.gz"
+        package = next(file for file in runtime["files"]
+                       if file["rid"] == rid and file["name"].endswith(extension))
+        checksum = package["hash"]
+        if not re.fullmatch(r"[a-fA-F0-9]{128}", checksum):
+            raise RuntimeError("Invalid Microsoft .NET runtime SHA-512 checksum")
+        self.cache.mkdir(parents=True, exist_ok=True, mode=0o700)
+        with tempfile.TemporaryDirectory(dir=self.cache) as temporary:
+            archive = Path(temporary) / "download"
+            if fetch(package["url"], archive, "sha512").lower() != checksum.lower():
+                raise RuntimeError("Microsoft .NET runtime checksum mismatch")
+            extracted = Path(temporary) / "runtime"
+            extracted.mkdir()
+            unpack(archive, extracted)
+            launcher = "dotnet.exe" if self.system == "windows" else "dotnet"
+            if not (extracted / launcher).is_file():
+                raise RuntimeError("Microsoft .NET archive did not contain the runtime launcher")
+            self.publish_dotnet_cache(extracted, destination)
+
+    def dotnet_icu_environment(self):
+        if self.system != "linux":
+            return {}
+        root = self.cache / f"dotnet-icu-{self.arch}"
+        if root.is_symlink():
+            raise RuntimeError("Refusing a symlinked ICU cache")
+        library = next(root.glob("usr/lib/*/libicuuc.so.*"), None)
+        if library is None:
+            return {}
+        paths = [str(library.parent), os.environ.get("LD_LIBRARY_PATH", "")]
+        return {"LD_LIBRARY_PATH": os.pathsep.join(filter(None, paths))}
+
+    def install_dotnet_icu(self):
+        if self.system != "linux" or linux_family() != "debian":
+            raise RuntimeError("The .NET 8 runtime requires the OS ICU libraries")
+        packages = run(["apt-cache", "pkgnames", "libicu"], capture=True, log=self.log, timeout=30)
+        versions = [int(match[1]) for line in packages.splitlines()
+                    if (match := re.fullmatch(r"libicu(\d+)", line))]
+        if not versions:
+            raise RuntimeError("Ubuntu package metadata has no ICU runtime package; refresh the APT package lists")
+        self.cache.mkdir(parents=True, exist_ok=True, mode=0o700)
+        with tempfile.TemporaryDirectory(dir=self.cache) as temporary:
+            directory = Path(temporary)
+            run(["apt-get", "download", f"libicu{max(versions)}:{self.arch}"],
+                cwd=directory, log=self.log, timeout=180)
+            package = next(directory.glob("libicu*.deb"), None)
+            if package is None:
+                raise RuntimeError("APT did not download an ICU runtime package")
+            extracted = directory / "icu"
+            run(["dpkg-deb", "-x", package, extracted], log=self.log, timeout=60)
+            if not any(extracted.glob("usr/lib/*/libicuuc.so.*")):
+                raise RuntimeError("The Ubuntu ICU package did not contain the expected runtime library")
+            self.publish_dotnet_cache(extracted, self.cache / f"dotnet-icu-{self.arch}")
+
+    @staticmethod
+    def publish_dotnet_cache(source, destination):
+        if destination.is_symlink():
+            raise RuntimeError("Refusing to modify a symlinked prerequisite cache")
+        try:
+            source.rename(destination)
+        except OSError:
+            if not destination.is_dir() or destination.is_symlink():
+                raise
+
     def version(self, name, cmd, cwd=None):
         flag = {"gitleaks": "version", "syft": "version", "grype": "version"}.get(name, "--version")
         if name == "java":
@@ -382,15 +567,22 @@ class Installer:
             javac = java.with_name("javac.exe" if os.name == "nt" else "javac")
             if not javac.exists():
                 raise RuntimeError("A JDK with javac is required")
-            run([javac, "-version"], capture=True, timeout=30)
+            compiler_version = run([javac, "-version"], capture=True, timeout=30)
         if self.log is not None:
-            print(f"\n--- {name} version check ---", file=self.log, flush=True)
+            print(f"\n--- {name} version check ({cmd[0]}) ---", file=self.log, flush=True)
+            if name == "java":
+                print(compiler_version.strip(), file=self.log, flush=True)
         tool_env = self.semgrep_env if name == "semgrep" else self.scratch_env
         env = {**os.environ, **tool_env} if tool_env else None
         output = run([*cmd, flag], cwd=cwd, capture=True, log=self.log, timeout=180, env=env)
         pattern = (r"(?mi)^Version:\s*(\d+\.\d+(?:\.\d+)?)"
                    if name in {"syft", "grype"} and "Version:" in output
                    else r"\b(\d+\.\d+(?:\.\d+)?)\b")
+        if name == "mvn":
+            if self.log is not None:
+                print(output.strip(), file=self.log, flush=True)
+            # Quiet Maven prints the version number alone.
+            pattern = r"(?m)^(?:Apache Maven )?(\d+\.\d+\.\d+)\b"
         match = re.search(pattern, output)
         if not match or tuple(map(int, match[1].split("."))) < MINIMUM[name]:
             raise RuntimeError("Version is missing or below the supported minimum")
@@ -400,7 +592,7 @@ class Installer:
             os.environ["PATH"] = f"{java.parent}{os.pathsep}{os.environ['PATH']}"
         return match[1]
 
-    def ensure(self, name, wrapper=None, cwd=None):
+    def ensure(self, name, wrapper=None, cwd=None, *, on_install=None):
         from datetime import datetime, timezone
         ensure_started = time.perf_counter()
         ensure_started_at = datetime.now(timezone.utc).isoformat()
@@ -408,6 +600,10 @@ class Installer:
         probe_error = None
         try:
             existing = shutil.which(name)
+            if name == "mvn" and self.system == "windows" and (
+                not existing or not Path(existing).suffix
+            ):
+                existing = shutil.which("mvn.cmd")
             java_home = os.environ.get("JAVA_HOME") if name == "java" else None
             java = Path(java_home) / ("bin/java.exe" if os.name == "nt" else "bin/java") if java_home else None
             candidates = [wrapper, [java] if java and java.is_file() else None,
@@ -434,13 +630,16 @@ class Installer:
                     continue
                 self.records[name] = {"status": "reused", "version": version}
                 return cmd
+            if (self.system, self.arch) == ("windows", "arm64") and name in {"semgrep", "grype"}:
+                raise RuntimeError(f"No native Windows ARM64 package is pinned for {name}. "
+                                   "Provision an approved compatible executable or use a supported Linux environment. "
+                                   "Required scanner coverage is incomplete.")
             if not self.allow:
                 detail = f" Last version check: {probe_error}" if probe_error else ""
                 raise RuntimeError(f"Missing or incompatible; installation disabled.{detail}")
-            if name == "semgrep" and (self.system, self.arch) == ("windows", "arm64"):
-                raise RuntimeError(f"Semgrep {PYPI[name]} publishes no native wheel for "
-                                   f"{self.system}/{self.arch}; use an approved compatible installation")
             status = "installation_failed"
+            if on_install is not None:
+                on_install()
             cmd = self.install(name)
             try:
                 version = self.version(name, cmd, cwd)
@@ -459,6 +658,115 @@ class Installer:
                 self.records[name]["startedAt"] = ensure_started_at
                 self.records[name]["completedAt"] = datetime.now(timezone.utc).isoformat()
                 self.records[name]["durationSeconds"] = round(time.perf_counter() - ensure_started, 2)
+
+    def ensure_gradle_jdk(self, root):
+        if self.system != "linux":
+            return
+
+        versions = set()
+
+        for filename in ("build.gradle", "build.gradle.kts"):
+            file = root / filename
+            if file.is_file():
+                content = file.read_text(
+                    encoding="utf-8", errors="replace"
+                )
+                versions.update(re.findall(
+                    r"JavaLanguageVersion\.of\s*\(\s*(\d+)\s*\)",
+                    content
+                ))
+
+        paths = []
+
+        for version in sorted(versions):
+            roots = list(Path("/usr/lib/jvm").glob("*"))
+            roots += list(self.cache.glob("java-toolchain-*/*"))
+
+            selected = None
+
+            for home in roots:
+                javac = home / "bin/javac"
+                if not javac.is_file():
+                    continue
+                try:
+                    output = run(
+                        [javac, "-version"],
+                        capture=True, log=self.log, timeout=30
+                    )
+                    if self.log is not None:
+                        print(f"{javac}: {output.strip()}", file=self.log)
+                    match = re.search(r"javac\s+(\d+)", output)
+                    if match and match[1] == version:
+                        selected = home.resolve()
+                        break
+                except (OSError, RuntimeError, subprocess.SubprocessError):
+                    continue
+
+            if selected is None:
+                if not self.allow:
+                    raise RuntimeError(
+                        f"Java {version} missing; installation disabled"
+                    )
+
+                print(f"Java {version}: INSTALLING", flush=True)
+
+                arch = {"amd64": "x64", "arm64": "aarch64"}[self.arch]
+                api = (
+                    f"https://api.adoptium.net/v3/assets/latest/"
+                    f"{version}/hotspot?architecture={arch}"
+                    "&image_type=jdk&os=linux&vendor=eclipse"
+                )
+
+                assets = json.loads(fetch(api))
+                if not assets:
+                    raise RuntimeError(f"No JDK available for Java {version}")
+
+                package = assets[0]["binary"]["package"]
+                checksum = package["checksum"]
+
+                if not re.fullmatch(r"[a-fA-F0-9]{64}", checksum):
+                    raise RuntimeError("Invalid JDK checksum")
+
+                self.cache.mkdir(parents=True, exist_ok=True)
+
+                destination = self.cache / (
+                    f"java-toolchain-{version}-{self.arch}-{checksum[:12]}"
+                )
+
+                if not destination.exists():
+                    with tempfile.TemporaryDirectory(dir=self.cache) as temp:
+                        archive = Path(temp) / "jdk.tar.gz"
+                        if fetch(package["link"], archive).lower() != checksum.lower():
+                            raise RuntimeError("JDK checksum mismatch")
+
+                        extracted = Path(temp) / "extracted"
+                        extracted.mkdir()
+                        unpack(archive, extracted)
+                        extracted.rename(destination)
+
+                selected = next(
+                    (home for home in destination.iterdir()
+                     if (home / "bin/javac").is_file()), None
+                )
+
+                if selected is None:
+                    raise RuntimeError("Downloaded JDK is incomplete")
+
+                output = run([selected / "bin/javac", "-version"],
+                             capture=True, log=self.log, timeout=30)
+                if self.log is not None:
+                    print(f"{selected / 'bin/javac'}: {output.strip()}", file=self.log)
+
+            paths.append(str(selected))
+            if self.log is not None:
+                print(f"Java {version}: validated Gradle JDK at {selected}", file=self.log)
+
+        if paths:
+            existing = os.environ.get("ACCIDION_GRADLE_JDK_PATHS", "")
+            paths.extend(filter(None, existing.split(",")))
+            os.environ["ACCIDION_GRADLE_JDK_PATHS"] = ",".join(
+                dict.fromkeys(paths)
+            )
 
     def pypi_package(self, name):
         if name == "semgrep" and (self.system, self.arch) == ("macos", "amd64"):
@@ -510,7 +818,7 @@ class Installer:
             self.cache.mkdir(parents=True, exist_ok=True, mode=0o700)
             self.install_archive(name)
         else:
-            run(package_command(self.system, name), log=self.log, timeout=1800)
+            run(package_command(self.system, name), log=self.log, timeout=1800, progress=f"{name} installation")
             refresh_windows_path()
             if self.system == "macos" and name == "java":
                 home = run(["/usr/libexec/java_home", "-v", "21"], capture=True, timeout=30).strip()
@@ -534,17 +842,17 @@ class Installer:
             pip = run([python, "-m", "pip", "--version"], capture=True, timeout=60)
         except (OSError, RuntimeError):
             try:
-                run([sys.executable, "-m", "venv", "--clear", base], log=self.log)
+                run([sys.executable, "-m", "venv", "--clear", base], log=self.log, progress=f"{name} virtual environment setup")
             except RuntimeError:
                 if self.system != "linux":
                     raise
                 if linux_family() == "debian":
                     # Debian can ship the system interpreter without ensurepip.
-                    run([sys.executable, "-m", "venv", "--clear", "--without-pip", base], log=self.log)
+                    run([sys.executable, "-m", "venv", "--clear", "--without-pip", base], log=self.log, progress=f"{name} virtual environment setup")
                     self.bootstrap_pip(python)
                 else:
-                    run(package_command(self.system, "pip"), log=self.log)
-                    run([sys.executable, "-m", "venv", "--clear", base], log=self.log)
+                    run(package_command(self.system, "pip"), log=self.log, progress="pip installation")
+                    run([sys.executable, "-m", "venv", "--clear", base], log=self.log, progress=f"{name} virtual environment setup")
             pip = run([python, "-m", "pip", "--version"], capture=True, log=self.log, timeout=60)
             status = "installed"
         else:
@@ -552,7 +860,7 @@ class Installer:
         self.records[f"pip:{name}"] = {"status": status, "version": pip.split()[1]}
         try:
             run([python, "-m", "pip", "--disable-pip-version-check", "install", "--only-binary=:all:",
-                 "--retries", "2", package], log=self.log)
+                 "--retries", "2", package], log=self.log, progress=f"{name} installation")
         except RuntimeError as error:
             raise RuntimeError(f"Could not install {name} {version} wheels for {self.system}/{self.arch} "
                                f"with Python {sys.version_info.major}.{sys.version_info.minor}. "
@@ -570,7 +878,7 @@ class Installer:
                 raise RuntimeError("Download checksum mismatch for pip")
             launch = "import runpy, sys; sys.path.insert(0, sys.argv.pop(1)); runpy.run_module('pip', run_name='__main__')"
             run([python, "-I", "-c", launch, archive, "--disable-pip-version-check", "install",
-                 "--no-index", "--no-deps", archive], log=self.log, timeout=120)
+                 "--no-index", "--no-deps", archive], log=self.log, timeout=120, progress="pip installation")
 
     def install_archive(self, name):
         version = LINUX_JDK if name == "java" else self.release_version(name)

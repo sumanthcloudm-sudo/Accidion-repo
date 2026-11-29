@@ -9,11 +9,19 @@ gradle.projectsEvaluated {
                     it.canBeResolved && it.name in ["runtimeClasspath", "compileClasspath"]
                 }
                 configurations.each { configuration ->
-                    configuration.files.eachWithIndex { artifact, artifactIndex ->
+                    def module = org.gradle.api.artifacts.component.ModuleComponentIdentifier
+                    configuration.incoming.artifacts.artifacts.eachWithIndex { resolved, artifactIndex ->
+                        def artifact = resolved.file
+                        def id = resolved.id.componentIdentifier
+                        def folder = "$index/${configuration.name}/$artifactIndex"
+                        if (module.isInstance(id)) {
+                            def group = id.group.replace('.', '/')
+                            folder = "gradle-modules/$folder/$group/${id.module}/${id.version}"
+                        }
                         if (artifact.isFile()) {
                             project.copy {
                                 from artifact
-                                into new File(destination, "$index/${configuration.name}/$artifactIndex")
+                                into new File(destination, folder)
                             }
                         }
                     }
@@ -31,7 +39,7 @@ gradle.projectsEvaluated {
             def module = org.gradle.api.artifacts.component.ModuleComponentIdentifier
             def projectComponent = org.gradle.api.artifacts.component.ProjectComponentIdentifier
             def rows = [] as Set
-            root.allprojects.each { project ->
+            root.allprojects.eachWithIndex { project, projectIndex ->
                 def source = root.projectDir.toPath().relativize(project.buildFile.toPath()).toString()
                 project.configurations.findAll {
                     it.canBeResolved && it.name in ["runtimeClasspath", "compileClasspath"]
@@ -40,24 +48,28 @@ gradle.projectsEvaluated {
                         resolved.isInstance(it) && !it.constraint &&
                             (module.isInstance(it.selected.id) || projectComponent.isInstance(it.selected.id))
                     }.each { direct ->
-                        def parent = direct.selected.moduleVersion
-                        def parentName = parent ? "${parent.group}:${parent.name}".toString() :
-                            direct.selected.id.displayName
-                        def pending = [[direct.selected, "Direct"]]
-                        def seen = [] as Set
+                        def requested = direct.requested
+                        def selector = org.gradle.api.artifacts.component.ModuleComponentSelector
+                        def projectSelector = org.gradle.api.artifacts.component.ProjectComponentSelector
+                        def requestedProject = projectSelector.isInstance(requested)
+                        def coordinate = selector.isInstance(requested) ? "${requested.group}:${requested.module}".toString() :
+                            (requestedProject ? requested.projectPath : null)
+                        def pending = [[direct.selected, [[project.path, null]], [] as Set]]
                         while (pending) {
-                            def (node, kind) = pending.remove(pending.size() - 1)
-                            if (!seen.add([node.id, kind])) {
+                            def (node, ancestors, visited) = pending.remove(pending.size() - 1)
+                            def id = node.id
+                            if (visited.contains(id)) {
                                 continue
                             }
-                            def id = node.id
+                            def chain = ancestors + [module.isInstance(id) ?
+                                ["${id.group}:${id.module}".toString(), id.version] : [id.displayName, null]]
                             if (module.isInstance(id)) {
-                                rows.add([component: "${id.group}:${id.module}".toString(),
-                                          version: id.version, kind: kind, source: source,
-                                          direct: parentName, directVersion: parent?.version])
+                                rows.add([chain: chain, source: source, requested: coordinate, requestedProject: requestedProject,
+                                          configuration: configuration.name, projectIndex: projectIndex])
                             }
+                            def route = visited + id
                             node.dependencies.findAll { resolved.isInstance(it) && !it.constraint }.each {
-                                pending.add([it.selected, "Transitive"])
+                                pending.add([it.selected, chain, route])
                             }
                         }
                     }

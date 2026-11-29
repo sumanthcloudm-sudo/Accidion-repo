@@ -302,7 +302,6 @@ class StandaloneTests(unittest.TestCase):
             self.assertEqual(invalid.returncode, 2)
             self.assertNotIn("fixture-only", invalid.stderr)
 
-    @unittest.skipIf(os.name == "nt", "Native Git Bash supplies Windows prerequisites")
     def test_bootstrap_missing_python_and_offline(self):
         bash = host_bash()
         if not bash:
@@ -315,28 +314,50 @@ class StandaloneTests(unittest.TestCase):
             shutil.copyfile(ROOT / "security-scan.sh", launcher)
             binaries = root / "minimal path"
             binaries.mkdir()
-            for name in ("uname", "dirname", "cat", "mktemp", "rm"):
-                (binaries / name).symlink_to(shutil.which(name))
+            commands = ["uname", "dirname", "cat", "mktemp", "rm"]
+            if os.name == "nt":
+                commands.append("cygpath")
+            for name in commands:
+                executable = subprocess.check_output([bash, "-c", 'command -v "$1"', "test", name],
+                                                     text=True).strip()
+                wrapper = binaries / name
+                wrapper.write_text(f'#!/bin/sh\nexec "{executable}" "$@"\n', encoding="ascii", newline="\n")
+                wrapper.chmod(0o700)
             curl = binaries / "curl"
-            curl.write_text("#!/bin/sh\necho 'simulated network failure' >&2\nexit 7\n")
+            curl.write_text("#!/bin/sh\necho 'simulated network failure' >&2\nexit 7\n",
+                            encoding="ascii", newline="\n")
             curl.chmod(0o700)
             env = {**os.environ, "PATH": str(binaries), "ACCIDION_HOME": str(root / "home"), "TMPDIR": str(root)}
             env["UV_PYTHON_INSTALL_DIR"] = str(root / "managed python")
+            if os.name == "nt":
+                # The launcher also discovers Python in the Windows per-user install directory.
+                local_data = root / "empty local app data"
+                local_data.mkdir()
+                env["LOCALAPPDATA"] = str(local_data)
             env.pop("BASH_ENV", None)
             for options, expected in (
                 (["--no-install"], "installation disabled"),
-                ([], "Automatic Python installation failed"),
+                ([], "Python: FAILED (check network access and installation permissions)"),
             ):
-                result = subprocess.run([bash, launcher.name, *options], cwd=app, env=env,
-                                        capture_output=True, text=True, timeout=30)
-                self.assertEqual(result.returncode, 2)
+                command = [bash, launcher.name, *options]
+                if os.name == "nt":
+                    # Git Bash's launcher adds its own binaries ahead of the supplied PATH.
+                    # Reset PATH inside Bash before invoking the actual shell.
+                    command = [bash, "-c", 'PATH="$(cygpath -au -- "$1")" || exit; export PATH; '
+                               'shift; exec "$BASH" "$@"', "offline-bootstrap", str(binaries),
+                               launcher.name, *options]
+                result = subprocess.run(command, cwd=app, env=env, capture_output=True, text=True, timeout=30)
+                self.assertEqual(result.returncode, 2, (options, result.stdout, result.stderr))
                 self.assertIn(expected, result.stderr)
                 if not options:
-                    self.assertIn("simulated network failure", result.stderr)
+                    self.assertIn("Python: INSTALLING", result.stdout)
+                    logs = list(root.glob("accidion-python-install.*"))
+                    self.assertEqual(len(logs), 1)
+                    self.assertIn("simulated network failure", logs[0].read_text(encoding="utf-8"))
                 self.assertEqual(list(root.glob("accidion-kit.*")), [])
 
     def test_grype_catalogs_directory_when_syft_is_unavailable(self):
-        with tempfile.TemporaryDirectory() as directory:
+        with tempfile.TemporaryDirectory(dir=Path.home()) as directory:
             root = Path(directory)
             project = root / "app"
             project.mkdir()
@@ -381,7 +402,6 @@ class StandaloneTests(unittest.TestCase):
             self.assertEqual(targets, [f"dir:{project.resolve()}"])
             self.assertTrue(all(not path.exists() for path in scratch_paths))
 
-    @unittest.skipUnless(os.name == "nt", "Uses Windows file sharing")
     def test_dependency_check_recovers_only_orphaned_update_lock(self):
         with tempfile.TemporaryDirectory() as directory:
             database = Path(directory)
@@ -398,8 +418,12 @@ class StandaloneTests(unittest.TestCase):
             with lock.open("rb"):
                 self.assertFalse(recover_dependency_check_lock(database))
                 self.assertEqual(lock.read_bytes(), marker)
-            self.assertTrue(recover_dependency_check_lock(database))
-            self.assertFalse(lock.exists())
+            if os.name == "nt":
+                self.assertTrue(recover_dependency_check_lock(database))
+                self.assertFalse(lock.exists())
+            else:
+                self.assertFalse(recover_dependency_check_lock(database))
+                self.assertEqual(lock.read_bytes(), marker)
             self.assertEqual(data.read_bytes(), b"database fixture")
 
     def test_timeout_stops_scanner_children(self):

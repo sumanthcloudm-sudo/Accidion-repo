@@ -122,16 +122,73 @@ def rule_title(identifier):
                   lambda match: match[0].upper(), title)
 
 
-def location(path, project, *, local_only=False):
+def location(path, project, *, repository_rooted=False):
     if not isinstance(path, str) or not path:
         return None
-    candidate = Path(path)
-    if candidate.is_absolute():
-        try:
-            return candidate.relative_to(project).as_posix()
-        except ValueError:
-            return None if local_only else path
-    return None if local_only else path.replace("\\", "/")
+    normalized = path.replace(chr(92), "/")
+    if repository_rooted and normalized.startswith("/") and not normalized.startswith("//"):
+        normalized = normalized[1:]
+    if PureWindowsPath(normalized).drive and not Path(normalized).is_absolute():
+        return None
+    return project_source(normalized, project)
+
+
+def reported_severity(*values):
+    for value in values:
+        if isinstance(value, str):
+            severity = value.strip().upper()
+            if severity in SEVERITIES and severity != "UNKNOWN":
+                return severity
+    return "UNKNOWN"
+
+
+def cvss_rating(score):
+    if type(score) not in (float, int) or not 0 < score <= 10:
+        return "UNKNOWN"
+    for threshold, severity in ((9, "CRITICAL"), (7, "HIGH"), (4, "MEDIUM")):
+        if score >= threshold:
+            return severity
+    return "LOW"
+
+
+def advisory_severity(advisory):
+    for key in ("cvssv4", "cvssv3", "cvssv2"):
+        metric = advisory.get(key)
+        if isinstance(metric, dict):
+            score_rating = cvss_rating(metric.get("baseScore")) if key != "cvssv2" else None
+            severity = reported_severity(metric.get("baseSeverity"), metric.get("severity"), score_rating)
+            if severity != "UNKNOWN":
+                return severity
+    return "UNKNOWN"
+
+
+def grype_rating(vulnerability):
+    ratings = {
+        cvss_rating((metric.get("metrics") or {}).get("baseScore"))
+        for metric in vulnerability.get("cvss") or []
+        if str(metric.get("version")) in {"3.0", "3.1", "4.0"}
+    } - {"UNKNOWN"}
+    return next(iter(ratings)) if len(ratings) == 1 else "UNKNOWN"
+
+
+def grype_advisory_fixes(row, coordinate, installed):
+    """Corroborate fix suggestions against the exact package match in Grype's advisory data."""
+    vulnerability = row["vulnerability"]
+    fix = vulnerability.get("fix") or {}
+    identifier = vulnerability.get("id")
+    source = vulnerability.get("dataSource")
+    if not coordinate or not installed or not identifier or fix.get("state") != "fixed" or not references(source):
+        return []
+    return sorted({
+        suggestion for match in row.get("matchDetails") or []
+        if match.get("type") == "exact-direct-match"
+        and (match.get("found") or {}).get("vulnerabilityID") == identifier
+        and (match.get("searchedBy") or {}).get("namespace") == vulnerability.get("namespace")
+        and ((match.get("searchedBy") or {}).get("package") or {}).get("name") == coordinate
+        and ((match.get("searchedBy") or {}).get("package") or {}).get("version") == installed
+        and (suggestion := first_text((match.get("fix") or {}).get("suggestedVersion")))
+        and suggestion in (fix.get("versions") or [])
+    })
 
 
 def line(value):
@@ -139,13 +196,14 @@ def line(value):
 
 
 def dependency_evidence(item):
-    for package in item.get("packages", []):
+    matches = set()
+    for package in item.get("packages") or []:
         purl = package.get("id", "")
         match = re.match(r"pkg:maven/([^/]+)/([^@?]+)(?:@([^?]+))?", purl)
         if match:
             group, artifact, version = (unquote(part) if part else None for part in match.groups())
-            return f"{group}:{artifact}", version
-    return first_text(item.get("fileName")), None
+            matches.add((f"{group}:{artifact}", version))
+    return next(iter(matches)) if len(matches) == 1 else (first_text(item.get("fileName")), None)
 
 
 def new_issue(scanner, **evidence):
@@ -163,7 +221,9 @@ def new_issue(scanner, **evidence):
         issue["affected_filename"] = issue["affected_filename"] or path.name or None
         if not path.is_absolute() and not PureWindowsPath(source).drive and ".." not in path.parts:
             issue["relative_file_path"] = path.as_posix()
-    issue["severity"] = first_text(issue["severity"]).upper() if first_text(issue["severity"]) else "UNKNOWN"
+    issue["severity"] = reported_severity(issue["severity"])
+    if evidence.get("source_file") is None:
+        issue["start_line"] = issue["end_line"] = None
     missing = {
         "issue_description": "No detailed description was supplied.",
         "rule_id": "The scanner did not supply an identifier for this match.",
@@ -182,7 +242,7 @@ def new_issue(scanner, **evidence):
     }
     issue["evidence_limitations"] = {field: reason for field, reason in missing.items() if issue[field] is None}
     if issue["severity"] == "UNKNOWN":
-        issue["evidence_limitations"]["severity"] = "The scanner did not assign a severity."
+        issue["evidence_limitations"]["severity"] = "The scanner supplied no recognized severity or usable advisory rating. Review the rule or advisory, affected resource or version, and deployment context."
     if not issue["reference_links"]:
         issue["evidence_limitations"]["reference_links"] = "No usable reference URL was supplied."
     return issue
@@ -306,7 +366,8 @@ def semgrep_issues(report, project):
                         or "Semgrep security rule match",
                         vulnerability_category=first_text(*classes, meta.get("subcategory"), meta.get("category"))
                         or "Source code security",
-                        severity=extra.get("severity"), source_file=location(row.get("path"), project),
+                        severity={"ERROR": "HIGH", "WARNING": "MEDIUM", "INFO": "LOW"}.get(
+                            extra.get("severity"), extra.get("severity")), source_file=location(row.get("path"), project),
                         start_line=line((row.get("start") or {}).get("line")),
                         end_line=line((row.get("end") or {}).get("line")),
                         issue_description=first_text(extra.get("message")),
@@ -324,6 +385,40 @@ def semgrep_issues(report, project):
                                                          (row.get("end") or {}).get("line")))
 
 
+def local_maven_poms(project, pom):
+    """Follow only local parent files whose coordinates match the parent declaration."""
+    import xml.etree.ElementTree as ET
+
+    seen = set()
+    while pom not in seen:
+        seen.add(pom)
+        yield pom
+        try:
+            parent = ET.parse(pom).getroot().find("{*}parent")
+            if parent is None:
+                return
+            relative = parent.findtext("{*}relativePath", "../pom.xml").strip()
+            if not relative:
+                return
+            candidate = pom.parent / relative
+            if candidate.is_dir():
+                candidate /= "pom.xml"
+            if not (source := project_source(candidate, project)):
+                return
+            candidate = project / source
+            model = ET.parse(candidate).getroot()
+            inherited = ("groupId", "version")
+            coordinates = tuple(model.findtext(f"{{*}}{field}") or
+                                (model.findtext(f"{{*}}parent/{{*}}{field}") if field in inherited else None)
+                                for field in ("groupId", "artifactId", "version"))
+            claimed = tuple(parent.findtext(f"{{*}}{field}") for field in ("groupId", "artifactId", "version"))
+            if not all(coordinates) or coordinates != claimed or any("$" in value for value in coordinates):
+                return
+            pom = candidate
+        except (OSError, ValueError, ET.ParseError):
+            return
+
+
 def find_maven_declaration(project, component, version, *, declaration_pom=None,
                            direct_only=False, find_poms=None):
     from pathlib import Path
@@ -337,7 +432,7 @@ def find_maven_declaration(project, component, version, *, declaration_pom=None,
     matches = []
 
     if declaration_pom:
-        poms = (declaration_pom,)
+        poms = local_maven_poms(root, declaration_pom)
     else:
         poms = find_poms(root) if find_poms else root.rglob("pom.xml")
     for pom in poms:
@@ -435,8 +530,8 @@ def find_maven_declaration(project, component, version, *, declaration_pom=None,
                 record.get("groupId", "").strip() == group
                 and record.get("artifactId", "").strip() == artifact
                 and (
-                    resolve_version(record.get("version", "").strip()) == version
-                    or declaration_pom and not record.get("version")
+                    declaration_pom
+                    or resolve_version(record.get("version", "").strip()) == version
                 )
                 and (not (declaration_pom or direct_only) or not record["managed"])
             ):
@@ -445,6 +540,8 @@ def find_maven_declaration(project, component, version, *, declaration_pom=None,
                     record["start"],
                     record["end"]
                 ))
+        if declaration_pom and matches:
+            break
 
     if len(matches) == 1:
         return matches[0]
@@ -467,12 +564,9 @@ def dependency_review_evidence(digests, vulnerability):
     return evidence_digest([digests, material])
 
 
-def dependency_issues(report, project, *, terminal=False, declaration_lookup=find_maven_declaration):
+def dependency_issues(report, _project, *, terminal=False):
     for item in report["dependencies"]:
         component, version = dependency_evidence(item)
-        pom_file, start_line, end_line = declaration_lookup(
-            project, component, version
-        )
         for vuln in item.get("vulnerabilities") or []:
             identifier = first_text(vuln.get("name"))
             title = first_text(vuln.get("title"))
@@ -505,40 +599,47 @@ def dependency_issues(report, project, *, terminal=False, declaration_lookup=fin
             issue = new_issue("dependency-check", issue_name=issue_name,
                             root_cause=root_cause,
                             security_impact=security_impact,
-                            vulnerability_category="Java dependency vulnerability", severity=vuln.get("severity"),
-                            source_file=pom_file or location(item.get("filePath"), project, local_only=True),
-                            start_line=start_line,
-                            end_line=end_line,
-                            affected_filename=first_text(item.get("fileName")),
+                            vulnerability_category="Java dependency vulnerability",
+                            severity=reported_severity(vuln.get("severity"), advisory_severity(vuln)),
                             issue_description=first_text(vuln.get("description")),
                             recommended_remediation=remediation,
                             rule_id=identifier, cwe_id=identifiers(CWE, vuln.get("cwes")) or None,
                             cve_id=identifiers(CVE, identifier) or None, affected_dependency=component,
                             installed_version=version, reference_links=references(vuln.get("references")))
             if terminal:
-                packages = {package["id"] for package in item.get("packages", [])
+                packages = {package["id"] for package in (item.get("packages") or [])
                             if package.get("id", "").startswith("pkg:maven/")}
                 issue["_terminal"] = {
                     "package": next(iter(packages)) if len(packages) == 1 else None,
                     "aliases": advisory_ids(identifier),
                     "reviewEvidence": dependency_review_evidence(item.get("sha1"), vuln),
                     "locations": list_of(item.get("filePath")),
+                    "shaded": " (shaded: " in (item.get("fileName") or ""),
+                    "artifactName": first_text(item.get("fileName")),
                     "title": title,
                 }
             yield issue
 
 
-def grype_issues(report, _project, *, terminal=False, declaration_lookup=find_maven_declaration):
+def grype_issues(report, _project, *, terminal=False):
     for row in report["matches"]:
         vuln = row["vulnerability"]
         artifact = row.get("artifact") or {}
         identifier, component = first_text(vuln.get("id")), first_text(artifact.get("name"))
         label = " — ".join(filter(None, (identifier, component)))
-        versions = (vuln.get("fix") or {}).get("versions") or []
+        fix = vuln.get("fix") or {}
+        versions = fix.get("versions") or []
+        authoritative = {
+            reported_severity(entry.get("severity"))
+            for entry in row.get("relatedVulnerabilities") or []
+            if isinstance(identifier, str) and entry.get("id", "").upper() == identifier.upper()
+        } - {"UNKNOWN"}
+        related_rating = next(iter(authoritative)) if len(authoritative) == 1 else None
+        severity = reported_severity(vuln.get("severity"), grype_rating(vuln), related_rating)
         description = first_text(vuln.get("description"))
         installed = first_text(artifact.get("version"))
 
-        issue_name = first_text(vuln.get("title"), vuln.get("description")) or " — ".join(
+        issue_name = first_text(vuln.get("title")) or " — ".join(
             filter(None, ("Vulnerable package", identifier, component))
         )
 
@@ -567,37 +668,22 @@ def grype_issues(report, _project, *, terminal=False, declaration_lookup=find_ma
         group = first_text(metadata.get("pomGroupID"))
         artifact_id = first_text(metadata.get("pomArtifactID"), component)
 
-        pom_file, start_line, end_line = None, None, None
+        locations = list(dict.fromkeys(
+            path for item in artifact.get("locations") or []
+            for path in (item.get("path"), item.get("accessPath")) if first_text(path)
+        ))
+        virtual = first_text(metadata.get("virtualPath"))
+        _, separator, embedded_identity = (virtual or "").partition(".jar:")
+        shaded = bool(separator and embedded_identity == f"{group}:{artifact_id}")
+        if virtual and virtual not in locations:
+            locations.append(virtual)
 
-        if artifact.get("type") == "java-archive" and group and artifact_id:
-            pom_file, start_line, end_line = declaration_lookup(
-                _project, f"{group}:{artifact_id}", installed
-            )
-
-        package_paths = []
-        for item in artifact.get("locations") or []:
-            path = first_text(item.get("path"))
-            if path:
-                package_paths.append(path)
-
-        if pom_file and package_paths:
-            if not any(
-                path.replace(chr(92), "/").lstrip("/") == pom_file
-                for path in package_paths
-            ):
-                pom_file, start_line, end_line = None, None, None
-
-        affected_file = pom_file or (
-            package_paths[0] if len(set(package_paths)) == 1 else None
-        )
-
+        coordinate = f"{group}:{artifact_id}" if group and artifact_id else None
+        advisory_fixes = grype_advisory_fixes(row, coordinate, installed)
         issue = new_issue("grype", issue_name=issue_name,
-                        source_file=affected_file,
-                        start_line=start_line,
-                        end_line=end_line,
                         root_cause=root_cause,
                         security_impact=security_impact,
-                        vulnerability_category="Package vulnerability", severity=vuln.get("severity"),
+                        vulnerability_category="Package vulnerability", severity=severity,
                         issue_description=first_text(vuln.get("description")), recommended_remediation=remediation,
                         rule_id=identifier, cwe_id=identifiers(CWE, vuln.get("cwes")) or None,
                         cve_id=identifiers(CVE, [identifier, *(entry.get("id") for entry in row.get("relatedVulnerabilities") or [])]) or None,
@@ -609,6 +695,8 @@ def grype_issues(report, _project, *, terminal=False, declaration_lookup=find_ma
                         ),
                         fixed_version=versions or None, reference_links=references(vuln.get("urls"), vuln.get("dataSource")))
 
+        if advisory_fixes:
+            issue["advisory_fixed_versions"] = advisory_fixes
         if terminal:
             issue["_terminal"] = {
                 "package": first_text(artifact.get("purl")),
@@ -617,10 +705,9 @@ def grype_issues(report, _project, *, terminal=False, declaration_lookup=find_ma
                     for digest in (artifact.get("metadata") or {}).get("archiveDigests") or []
                     if isinstance(digest, dict) and digest.get("algorithm") and digest.get("value")
                 ), vuln),
-                "locations": list(dict.fromkeys([
-                    *package_paths, *(item["accessPath"] for item in artifact.get("locations") or []
-                                      if first_text(item.get("accessPath")))
-                ])),
+                "locations": locations,
+                "shaded": shaded,
+                "artifactName": PurePosixPath(locations[0].replace(chr(92), "/")).name if len(locations) == 1 else None,
                 "title": first_text(vuln.get("title")),
                 "fix_state": first_text((vuln.get("fix") or {}).get("state")),
                 "aliases": advisory_ids(identifier, [
@@ -664,13 +751,16 @@ def checkov_issues(report, project):
             lines = list_of(row.get("file_line_range"))
             rule = row.get("check_id")
             guidance = CHECKOV_GUIDANCE.get(rule)
-            path = row.get("file_abs_path") or row.get("repo_file_path")
+            path = row.get("file_abs_path") or row.get("repo_file_path") or row.get("file_path")
+            source = (location(row.get("file_abs_path"), project)
+                      or location(row.get("repo_file_path"), project, repository_rooted=True)
+                      or location(row.get("file_path"), project))
             yield new_issue("checkov", issue_name=(guidance[0] if guidance else first_text(row.get("check_name")) or rule_title(rule) or "Infrastructure check failed"),
                             root_cause=guidance[1] if guidance else None,
                             security_impact=guidance[2] if guidance else None,
                             vulnerability_category=first_text(row.get("bc_category"), scan.get("check_type"))
                             or "Infrastructure misconfiguration",
-                            severity=row.get("severity"), source_file=location(path, project) or row.get("file_path"),
+                            severity=row.get("severity"), source_file=source,
                             start_line=line(lines[0]) if lines else None,
                             end_line=line(lines[-1]) if len(lines) > 1 else None,
                             issue_description=first_text(row.get("description"), row.get("short_description"), row.get("check_name")),
@@ -814,8 +904,9 @@ def project_source(path, project):
         path = project / path
     try:
         resolved = path.resolve()
-        relative = resolved.relative_to(project)
-        return relative.as_posix() if resolved.is_file() else None
+        relative = resolved.relative_to(project.resolve())
+        generated = {".git", ".gradle", ".m2", ".cache", ".accidion", "target", "build", "reports"}
+        return relative.as_posix() if resolved.is_file() and not generated.intersection(relative.parts[:-1]) else None
     except (OSError, ValueError):
         return None
 
@@ -1020,7 +1111,7 @@ def source_remediation(issue):
     return (title, *infrastructure_guidance(issue, tech))
 
 
-def dependency_remediation(package, rows, project, contexts, declaration_lookup=find_maven_declaration):
+def dependency_remediation(package, rows, project):
     kind, component, version, variant = package[:4]
     if kind == "package":
         identity = component.rpartition("@")[0] or component
@@ -1030,15 +1121,14 @@ def dependency_remediation(package, rows, project, contexts, declaration_lookup=
 
     container = any(row.get("scan_target") == "container" for row in rows)
     project_dependency = any(row.get("scan_target") != "container" for row in rows)
-    context = contexts.get((package[1], version), ()) if kind == "maven" and project_dependency else ()
-    maven_source = any(technology(row["source_file"]) == "Maven" for row in rows)
-    if not context and (kind == "maven" or maven_source) and project_dependency:
-        path, start, end = declaration_lookup(project, package[1], version, direct_only=True)
-        if path:
-            context = [("Direct", package[1], version, source_label(path, start, end))]
-
+    context = list(dict.fromkeys(
+        ("Direct" if len(path["chain"]) == 2 else "Transitive", *path["chain"][1], path["declaration"])
+        for row in rows for path in row.get("dependency_paths", ())
+    )) if kind == "maven" and project_dependency else ()
     locations = []
     for _, _, _, source in context:
+        if not source:
+            continue
         path, separator, lines = source.rpartition(":")
         start, _, end = lines.partition("-")
         locations.append((path, int(start), int(end or start)) if separator and start.isdigit()
@@ -1058,10 +1148,13 @@ def dependency_remediation(package, rows, project, contexts, declaration_lookup=
             steps.append("For a direct Maven dependency, update the version, property, or imported BOM that controls it.")
         if "Gradle" in tools:
             steps.append("For a direct Gradle dependency, update its declaration or version catalog and refresh dependency locks if used.")
-    if "Transitive" in paths:
-        steps.append("Upgrade the listed direct parent so it resolves the affected library to the selected release.")
+    packaged = any(row.get("packaged_dependency") for row in rows)
+    if "Transitive" in paths and not packaged:
+        steps.append("Upgrade the listed direct dependency so it resolves the affected library to the selected release.")
     if project_dependency and not paths:
         steps.append("Use the build's dependency tree to locate the dependency and identify whether to update it or its parent.")
+    if packaged:
+        steps.append("Upgrade or replace the containing JAR. A direct override of the bundled library does not replace bytes inside the archive. Inspect the rebuilt JAR and rerun the scan.")
     if container:
         steps.append("Update the package in the Dockerfile or select a rebuilt base image with the corrected package.")
     verify = "Confirm the resolved version against each advisory, then rebuild, test, and rescan."
@@ -1072,8 +1165,10 @@ def dependency_remediation(package, rows, project, contexts, declaration_lookup=
             list(dict.fromkeys(parents)), version, steps, verify)
 
 
-def verification_commands(project, locations, package, rule):
+def verification_commands(project, locations, package, rule, *, gradle_configuration="runtimeClasspath"):
     checks = {}
+    if gradle_configuration not in {"compileClasspath", "runtimeClasspath"}:
+        gradle_configuration = "runtimeClasspath"
     for source, _, _ in locations:
         path = Path(source)
         if path.is_absolute() or ".." in path.parts:
@@ -1101,7 +1196,7 @@ def verification_commands(project, locations, package, rule):
                     launcher = "../" * distance + wrapper if distance else f"./{wrapper}"
                     break
             checks[folder.as_posix(), f"{launcher} dependencyInsight --dependency {artifact} "
-                   "--configuration runtimeClasspath"] = None
+                   f"--configuration {gradle_configuration}"] = None
         elif tech == "Docker":
             command = {
                 "CKV_DOCKER_2": "docker inspect --format '{{.State.Health.Status}}' <container>",
@@ -1110,6 +1205,19 @@ def verification_commands(project, locations, package, rule):
             }.get(rule)
             if command:
                 checks[folder.as_posix(), command] = None
+    if package and not checks and package[0] in {"maven", "reported"}:
+        coordinate = package[1]
+        exact = package[0] == "maven" and re.fullmatch(r"[a-zA-Z0-9_.-]+:[a-zA-Z0-9_.-]+", coordinate)
+        wrapper = "mvnw.cmd" if os.name == "nt" else "mvnw"
+        if (project / "pom.xml").is_file():
+            launcher = f"./{wrapper}" if (project / wrapper).is_file() else "mvn"
+            include = f" -Dincludes={coordinate}" if exact else ""
+            checks[".", f"{launcher} dependency:tree{include}"] = None
+        if any((project / name).is_file() for name in ("build.gradle", "build.gradle.kts", "settings.gradle", "settings.gradle.kts")):
+            wrapper = "gradlew.bat" if os.name == "nt" else "gradlew"
+            launcher = f"./{wrapper}" if (project / wrapper).is_file() else "gradle"
+            task = f"dependencyInsight --dependency {coordinate}" if exact else "dependencies"
+            checks[".", f"{launcher} {task} --configuration runtimeClasspath"] = None
     return checks
 
 
@@ -1183,6 +1291,11 @@ def terminal_evidence(findings, emit, metadata):
                 emit(f"      Source file: {path}")
                 if issue["start_line"]:
                     emit(f"      Line number(s): {source_label('', issue['start_line'], issue['end_line'])[1:]}")
+            if reason := issue["evidence_limitations"].get("dependency_path"):
+                emit(f"      Dependency path: {reason}")
+            if native := metadata[id(issue)].get("sourceLocation"):
+                if native[0] and not path:
+                    emit(f"      Scanner location: {source_label(*native)}")
             for path in metadata[id(issue)].get("locations", ()):
                 if path:
                     emit(f"      Scanner location: {path}")
@@ -1191,6 +1304,8 @@ def terminal_evidence(findings, emit, metadata):
             extra_ids = sorted(set(issue["cve_id"] or []) - aliases - {issue["rule_id"]})
             if extra_ids:
                 emit(f"      Related advisories: {', '.join(extra_ids)}")
+            if versions := issue.get("advisory_fixed_versions"):
+                emit(f"      Advisory-backed fixed versions: {', '.join(versions)}")
             if issue["fixed_version"]:
                 emit(f"      Reported fixed versions: {', '.join(list_of(issue['fixed_version']))}")
             if state := metadata[id(issue)].get("fix_state"):
@@ -1233,13 +1348,12 @@ def terminal_inventory(report, emit):
         terminal_field(emit, "Component examples", ", ".join(examples[:3]))
 
 
-def terminal_issue(number, scanner, package, findings, project, contexts, emit, details, metadata,
-                   declaration_lookup=find_maven_declaration):
+def terminal_issue(number, scanner, package, findings, project, emit, details, metadata):
     rows = [issue for evidence, _ in findings for issue in evidence]
     primary = rows[0]
     if package:
         component, locations, dependency_type, parents, version, steps, verification = (
-            dependency_remediation(package, rows, project, contexts, declaration_lookup)
+            dependency_remediation(package, rows, project)
         )
         title = dependency_title(component, rows, metadata)
         risks = dependency_risks(findings)
@@ -1303,8 +1417,7 @@ def terminal_issue(number, scanner, package, findings, project, contexts, emit, 
         terminal_evidence(findings, emit, metadata)
 
 
-def terminal_summary(issues, metadata, project, contexts, emit, *,
-                     details=False, statuses=None, inventory=None, declaration_lookup=find_maven_declaration):
+def terminal_summary(issues, metadata, project, emit, *, details=False, statuses=None, inventory=None):
     unique_groups, counts = terminal_groups(issues, metadata)
     evidence_by_issue = {id(issue): dict(row) for issue, row in zip(issues, metadata)}
     review = Counter(groups=len(unique_groups))
@@ -1354,6 +1467,5 @@ def terminal_summary(issues, metadata, project, contexts, emit, *,
             terminal_field(emit, "Unique findings in this scanner", grouped)
             terminal_field(emit, "Review groups in this scanner", len(groups))
         for number, (package, findings) in enumerate(groups, 1):
-            terminal_issue(number, label, package, findings, project, contexts, emit, details, evidence_by_issue,
-                           declaration_lookup)
+            terminal_issue(number, label, package, findings, project, emit, details, evidence_by_issue)
     return counts, review

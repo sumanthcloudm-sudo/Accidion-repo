@@ -187,6 +187,175 @@ def private_run_path(parent):
     return path
 
 
+
+GIB = 1024 ** 3
+
+
+def volatile_filesystem(path):
+    """Recognize Linux memory-backed mounts, including a WSL /tmp override."""
+    if not sys.platform.startswith("linux"):
+        return False
+    try:
+        mounts = Path("/proc/self/mountinfo").read_text().splitlines()
+    except OSError:
+        return False
+    best = (0, "")
+    for record in mounts:
+        mount, _, filesystem = record.partition(" - ")
+        if not filesystem:
+            continue
+        name = re.sub(r"\\([0-7]{3})", lambda match: chr(int(match[1], 8)), mount.split()[4])
+        if path.is_relative_to(Path(name)) and len(name) >= best[0]:
+            best = len(name), filesystem.split()[0]
+    return best[1] in {"tmpfs", "ramfs"}
+
+
+def grype_cache_path(home, environ):
+    configured = environ.get("GRYPE_DB_CACHE_DIR")
+    database = Path(configured).expanduser().resolve() if configured else (home / "grype-db").resolve()
+    if not configured and (volatile_filesystem(database) or database.is_relative_to(Path(tempfile.gettempdir()).resolve())):
+        database = (Path.home() / ".accidion" / "grype-db").resolve()
+    if volatile_filesystem(database):
+        raise ValueError(f"Grype database directory uses a memory-backed filesystem: {database}. "
+                         "Set GRYPE_DB_CACHE_DIR to a writable persistent volume outside the application.")
+    return database
+
+
+def check_grype_space(database, auto_update):
+    largest = max((path.stat().st_size for path in database.glob("*/vulnerability.db")
+                   if path.is_file()), default=0)
+    # An update can keep the existing database, an extracted replacement and a compressed
+    # archive on the same filesystem. Free space already excludes the existing database.
+    required = max(8 * GIB, 2 * largest + GIB) if auto_update or not largest else GIB // 2
+    free = shutil.disk_usage(database).free
+    if free < required:
+        raise RuntimeError(f"Grype needs {required / GIB:.1f} GiB free in {database}; "
+                           f"{free / GIB:.1f} GiB available. Free space or set GRYPE_DB_CACHE_DIR "
+                           "to a writable persistent volume outside the application. Existing caches were preserved.")
+    return free, required
+
+
+def windows_short_root(cache, report_dir, project, environ):
+    if max(len(str(cache)), len(str(report_dir))) <= 115:
+        return None
+    local = environ.get("LOCALAPPDATA")
+    if not local or not Path(local).is_absolute():
+        raise ValueError("A short Windows cache needs LOCALAPPDATA. Set ACCIDION_HOME and --report-dir to shorter paths.")
+    base = Path(local).resolve()
+    root = base / "Accidion"
+    if root.resolve() != root or root.is_relative_to(project) or len(str(root)) > 115:
+        raise ValueError("No safe short Windows cache is available. Set ACCIDION_HOME and --report-dir to shorter paths outside the application.")
+    return root
+
+
+def dependency_check_settings(environ, redactor, dotnet=None):
+    settings = {"connection.timeout": "20000", "connection.read.timeout": "60000",
+                "analyzer.central.retry.count": "2", "nvd.api.max.retry.count": "3"}
+    for suffix, key in (("CONNECT_TIMEOUT_MS", "connection.timeout"),
+                        ("READ_TIMEOUT_MS", "connection.read.timeout"), ("PROXY_PORT", "proxy.port")):
+        name = f"ACCIDION_DC_{suffix}"
+        if value := environ.get(name):
+            maximum = 65535 if suffix == "PROXY_PORT" else 120000
+            if not re.fullmatch(r"[0-9]{1,6}", value) or not 1 <= int(value) <= maximum:
+                raise ValueError(f"{name} must be an integer between 1 and {maximum}")
+            settings[key] = value
+    for suffix, key in (("PROXY_HOST", "proxy.server"), ("PROXY_USER", "proxy.username"),
+                        ("PROXY_PASSWORD", "proxy.password"), ("NON_PROXY_HOSTS", "proxy.nonproxyhosts"),
+                        ("CENTRAL_URL", "analyzer.central.url")):
+        name = f"ACCIDION_DC_{suffix}"
+        if value := environ.get(name):
+            if any(ord(char) < 32 or ord(char) > 126 for char in value):
+                raise ValueError(f"{name} must contain printable ASCII")
+            if suffix == "CENTRAL_URL":
+                url = urlsplit(value)
+                if (url.scheme != "https" or not url.hostname or url.username is not None
+                        or url.query or url.fragment or any(char.isspace() for char in value)):
+                    raise ValueError(f"{name} requires an HTTPS endpoint without credentials, query, or fragment")
+            if suffix in {"PROXY_USER", "PROXY_PASSWORD"}:
+                redactor.add([value])
+            settings[key] = value
+    if key := environ.get("NVD_API_KEY"):
+        if not re.fullmatch(r"[a-zA-Z0-9-]+", key):
+            raise ValueError("NVD_API_KEY contains unexpected characters")
+        redactor.add([key])
+        settings["nvd.api.key"] = key
+    properties = "".join(
+        key + "=" + value.replace(chr(92), chr(92) * 2).replace(" ", chr(92) + " ") + "\n"
+        for key, value in settings.items()
+    )
+    if dotnet is not None:
+        # Java properties use Unicode escapes for paths outside ASCII.
+        path = json.dumps(str(dotnet), ensure_ascii=True)[1:-1].replace(" ", r"\ ")
+        properties += f"analyzer.assembly.dotnet.path={path}\n"
+    return properties
+
+
+def stage_application_archives(project, archives, destination):
+    """Keep the scan argument list bounded, even for projects with many archives."""
+    for archive in archives:
+        target = destination / archive.relative_to(project)
+        target.parent.mkdir(parents=True, exist_ok=True)
+        try:
+            target.hardlink_to(archive)
+        except OSError:
+            shutil.copyfile(archive, target)
+
+
+def restore_application_archive_paths(report, staging, project):
+    prefix = staging.as_posix() + "/"
+    for dependency in report.get("dependencies") or []:
+        for entry in (dependency, *(dependency.get("relatedDependencies") or [])):
+            path = entry.get("filePath")
+            if not isinstance(path, str):
+                continue
+            normalized = path.replace(chr(92), "/")
+            if os.path.normcase(normalized).startswith(os.path.normcase(prefix)):
+                entry["filePath"] = str(project / normalized[len(prefix):])
+
+
+def dependency_check_attempts(invoke, log, output, timeout, diagnostic):
+    def run_attempt(budget):
+        start = log.tell()
+        invoke(budget)
+        log.seek(start)
+        try:
+            # Dependency-Check can exit zero without an analysis exception when
+            # assemblies were found but dotnet was missing from PATH.
+            if any(line.startswith("[ERROR] .NET Assembly Analyzer could not be initialized") for line in log):
+                raise RuntimeError("Dependency-Check coverage is incomplete. Install a working .NET 8 "
+                                   "runtime or SDK and make dotnet available on PATH for assembly analysis.")
+        finally:
+            log.seek(0, os.SEEK_END)
+
+    deadline = time.monotonic() + timeout
+    offset = log.tell()
+    try:
+        run_attempt(timeout)
+        return
+    except CommandTimeout:
+        raise
+    except RuntimeError:
+        log.seek(offset)
+        transient = False
+        rejected = False
+        for line in log:
+            transient |= bool(re.search(r"SocketTimeoutException|ConnectTimeoutException|ConnectionClosedException|Connection reset", line))
+            rejected |= bool(re.search(r"SSLHandshakeException|PKIX path building failed|Proxy Authentication Required", line))
+        log.seek(0, os.SEEK_END)
+        remaining = int(deadline - time.monotonic())
+        if not transient or rejected or remaining < 2:
+            raise
+    diagnostic("OWASP Dependency-Check | Retrying once after a transient network failure")
+    previous = output.with_suffix(".first-attempt")
+    if output.is_file():
+        output.replace(previous)
+    try:
+        run_attempt(remaining)
+    finally:
+        if previous.is_file() and not output.is_file():
+            previous.replace(output)
+
+
 def deduplicated_findings(issues, metadata):
     groups, counts = terminal_groups(issues, metadata)
     unique_findings = [
@@ -446,6 +615,18 @@ def native_finding_count(name, report):
 
 
 def report_error(name, report):
+    if name == "dependency-check":
+        scan_info = report.get("scanInfo")
+        if not isinstance(scan_info, dict) or not scan_info.get("engineVersion"):
+            return "Dependency-Check JSON report is missing engine metadata."
+        if scan_info.get("analysisExceptions"):
+            for record in scan_info["analysisExceptions"]:
+                error = record.get("exception") if isinstance(record, dict) else None
+                if isinstance(error, dict) and isinstance(error.get("message"), str):
+                    message = " ".join(error["message"].split())[:240]
+                    if message:
+                        return f"Dependency-Check coverage is incomplete. {message}"
+            return "Dependency-Check reported analysis exceptions. Coverage is incomplete."
     if name == "semgrep" and report.get("errors"):
         return "Semgrep reported scan errors. See the individual report."
     if name == "checkov" and any(scan["summary"].get("parsing_errors")
@@ -462,8 +643,131 @@ def select_dockerfile(files, project):
     return dockerfiles[0] if len(dockerfiles) == 1 else None
 
 
-def resolve_dependencies(project, builds, out, log, diagnostic, *, timeout=3600):
+MAVEN_DEPENDENCY_PLUGIN = "org.apache.maven.plugins:maven-dependency-plugin:3.8.1"
+MAVEN_EFFECTIVE_POM = "org.apache.maven.plugins:maven-help-plugin:3.5.1:effective-pom"
+
+
+def maven_effective_projects(args, root, target, log, timeout, env):
+    # The effective model can contain interpolated settings and credentials.
+    # Keep it and the goal's raw output out of all published scanner artifacts.
+    with tempfile.TemporaryDirectory(prefix="maven-model-", dir=target) as directory:
+        output = Path(directory) / "effective-pom.xml"
+        with tempfile.TemporaryFile(mode="w+", encoding="utf-8", errors="replace") as model_log:
+            try:
+                run([*args, MAVEN_EFFECTIVE_POM, f"-Doutput={output.as_posix()}"],
+                    cwd=root, log=model_log, timeout=timeout, env=env, progress="Maven effective project model")
+            except (OSError, RuntimeError, subprocess.SubprocessError) as error:
+                model_log.seek(0)
+                for line in model_log:
+                    if line.startswith("[ERROR]"):
+                        print(line.rstrip(), file=log)
+                raise RuntimeError(f"Could not obtain Maven effective project model: {error}") from error
+        model = ElementTree.parse(output).getroot()
+    return [model] if model.tag.rsplit("}", 1)[-1] == "project" else model.findall("{*}project")
+
+
+def verify_maven_tree_configuration(trees, projects):
+    keys = ("groupId", "artifactId", "version")
+    if Counter(tuple(tree[key] for key in keys) for tree in trees) != Counter(
+        tuple(project.findtext(f"{{*}}{key}") for key in keys) for project in projects
+    ):
+        raise RuntimeError("Maven dependency graphs do not match the effective reactor projects")
+
+    for project in projects:
+        filters = set()
+        for path in ("{*}build/{*}pluginManagement/{*}plugins/{*}plugin", "{*}build/{*}plugins/{*}plugin"):
+            for plugin in project.findall(path):
+                if (plugin.findtext("{*}artifactId") != "maven-dependency-plugin"
+                        or plugin.findtext("{*}groupId", "org.apache.maven.plugins") != "org.apache.maven.plugins"):
+                    continue
+                configs = plugin.findall("{*}configuration")
+                for execution in plugin.findall("{*}executions/{*}execution"):
+                    if execution.findtext("{*}id") == "default-cli":
+                        configs.extend(execution.findall("{*}configuration"))
+                for config in configs:
+                    for option in config:
+                        name = option.tag.rsplit("}", 1)[-1]
+                        value = "".join(option.itertext()).strip()
+                        if (name in {"includes", "excludes"} and value
+                                or name == "scope" and value not in {"", "test", "runtime"}):
+                            filters.add(name)
+        if filters:
+            module = project.findtext("{*}artifactId")
+            raise RuntimeError(f"Accidion cannot verify an unfiltered Maven dependency tree for {module}; "
+                               f"effective Maven tree filters: {', '.join(sorted(filters))}")
+
+
+def maven_tree_modules(log, offset):
+    """Count the projects in which Maven actually ran the explicit tree goal."""
+    heading = re.compile(r"^\[INFO\] --- (?:maven-)?dependency(?:-plugin)?:[^: ]+:tree"
+                         r" \(default-cli\) @ (\S+) ---$")
+    modules = Counter()
+    log.seek(offset)
+    try:
+        for line in log:
+            line = re.sub(r"\x1b\[[0-9;]*m", "", line.rstrip())
+            if line == "[INFO] BUILD FAILURE":
+                raise RuntimeError("Maven reported a failed build")
+            if match := heading.fullmatch(line):
+                modules[match[1]] += 1
+    finally:
+        log.seek(0, os.SEEK_END)
+    if not modules:
+        raise RuntimeError("Maven did not log dependency tree executions. Check Maven logging configuration")
+    return modules
+
+
+def maven_runtime_inventory(target, expected_modules, effective_projects=None):
+    trees = []
+    inventory = set()
+    for graph in sorted(target.glob("maven-modules/*/*/*/graph.json")):
+        data, = maven_trees(graph)
+        trees.append(data)
+        pending = [(node, True) for node in data.get("children") or []]
+        matched = set()
+        while pending:
+            node, runtime_branch = pending.pop()
+            required = runtime_branch and node["scope"] in {"compile", "runtime"}
+            pending.extend((child, required) for child in node.get("children") or [])
+            group, artifact, version = (node[key] for key in ("groupId", "artifactId", "version"))
+            classifier = node.get("classifier") or ""
+            directory = graph.parent.joinpath(*group.split("."), artifact, version)
+            stem = f"{artifact}-{version}" + (f"-{classifier}" if classifier else "")
+            artifacts = {
+                path for path in (directory.iterdir() if directory.is_dir() else ())
+                if path.name.startswith(stem + ".") and path.is_file()
+                and (path.suffix == ".pom") == (node["type"] == "pom")
+            }
+            if required and not artifacts:
+                raise RuntimeError(f"Maven did not stage {group}:{artifact}:{version}"
+                                   f" for {data['groupId']}:{data['artifactId']}")
+            matched.update(artifacts)
+            if required:
+                inventory.add((group, artifact, version, classifier, node["type"]))
+        graph.unlink()
+        # copy-dependencies can also stage companion POMs when configured to do so.
+        companions = {path.parent / f"{path.parent.parent.name}-{path.parent.name}.pom" for path in matched}
+        for path in graph.parent.rglob("*"):
+            repository_stem = f"{path.parent.parent.name}-{path.parent.name}"
+            # Maven repository metadata does not use artifact-version filenames.
+            if (path.name.startswith((repository_stem + ".", repository_stem + "-"))
+                    and path.is_file() and path not in matched and path not in companions):
+                raise RuntimeError(f"Maven staged an artifact absent from the dependency graph for "
+                                   f"{data['groupId']}:{data['artifactId']}: {path.name}")
+    actual_modules = Counter(data["artifactId"] for data in trees)
+    if missing := expected_modules - actual_modules:
+        raise RuntimeError("Missing dependency graphs for Maven modules: " + ", ".join(sorted(missing.elements())))
+    if actual_modules != expected_modules:
+        raise RuntimeError("Maven dependency graphs do not match the logged module executions")
+    if effective_projects is not None:
+        verify_maven_tree_configuration(trees, effective_projects)
+    write_json(target / "maven-dependency-tree.json", trees[0] if len(trees) == 1 else trees)
+    return inventory
+
+
+def resolve_dependencies(project, builds, out, log, diagnostic, *, timeout=3600, env=None):
     failures = []
+    maven_inventory = set()
     for index, (family, root, tool) in enumerate(builds):
         try:
             if not tool:
@@ -471,38 +775,80 @@ def resolve_dependencies(project, builds, out, log, diagnostic, *, timeout=3600)
             target = out / str(index)
             target.mkdir()
             if family == "maven":
-                args = [*tool, "-B", "-f", root / "pom.xml",
-                        "org.apache.maven.plugins:maven-dependency-plugin:3.8.1:copy-dependencies",
-                        "-Dmdep.useRepositoryLayout=true",
-                        f"-DoutputDirectory={target}"]
-            else:
-                args = [*tool, "--no-daemon", "--no-configuration-cache", "--console=plain", "--init-script",
-                        KIT / "accidion-dependencies.gradle", f"-PaccidionDependencyDirectory={target}",
-                        "accidionCollectDependencies"]
-            run(args, cwd=root, log=log, timeout=timeout)
-            if family == "maven":
-                tree_file = target / "maven-dependency-tree.json"
-
-                tree_args = [
-                    *tool, "-B", "-f", root / "pom.xml",
-                    "org.apache.maven.plugins:maven-dependency-plugin:3.8.1:tree",
-                    "-DoutputType=json", "-DappendOutput=true",
-                    f"-DoutputFile={tree_file.resolve()}"
+                pom = ElementTree.parse(root / "pom.xml").getroot()
+                # Maven evaluates these expressions for each effective project, including
+                # profile-selected and nested modules. Each module owns its output files.
+                module_output = (
+                    target.as_posix() + "/maven-modules/${project.groupId}/${project.artifactId}/${project.version}"
+                )
+                reactor = (pom.find("{*}modules/{*}module") is not None
+                           or pom.find("{*}profiles/{*}profile/{*}modules/{*}module") is not None)
+                lifecycle = ["package"] if reactor else []
+                skip_tests = ["-DskipTests"] if reactor else []
+                # Use the same properties in both invocations so they activate
+                # the same Maven profiles. Explicit plugin filters are checked
+                # against the effective model.
+                verification_args = [
+                    *tool, "-B", "-e", "-f", root / "pom.xml", *skip_tests,
+                    "-Dincludes=", "-Dexcludes=", "-Dscope=test",
+                    "-DincludeScope=runtime", "-Dmdep.useRepositoryLayout=true",
+                    f"-DoutputDirectory={module_output}",
+                    "-DoutputType=json", f"-DoutputFile={module_output}/graph.json",
                 ]
+                args = [*verification_args, *lifecycle,
+                        f"{MAVEN_DEPENDENCY_PLUGIN}:copy-dependencies", f"{MAVEN_DEPENDENCY_PLUGIN}:tree"]
+                print(f"\n--- Maven runtime dependency resolution in {root} ---", file=log, flush=True)
+                maven_env = dict(os.environ if env is None else env)
+                event_logger = "-Dorg.slf4j.simpleLogger.log.org.apache.maven.cli.event.ExecutionEventLogger=info"
+                maven_env["MAVEN_OPTS"] = (maven_env.get("MAVEN_OPTS", "") + " " + event_logger).strip()
+                started = time.monotonic()
+                effective_projects = maven_effective_projects(verification_args, root, target, log, timeout, maven_env)
+                remaining = int(timeout - (time.monotonic() - started))
+                if remaining <= 0:
+                    raise CommandTimeout(f"Maven dependency resolution exceeded the {timeout}-second timeout")
+                offset = log.tell()
+                run(args, cwd=root, log=log, timeout=remaining, env=maven_env, progress="Maven dependency resolution")
+                maven_inventory.update(maven_runtime_inventory(target, maven_tree_modules(log, offset), effective_projects))
+                continue
 
-            else:
-                tree_args = [*args[:-1], "accidionDependencyPaths"]
-
+            args = [*tool, "--no-daemon", "--no-configuration-cache", "--console=plain", "--init-script",
+                    KIT / "accidion-dependencies.gradle", f"-PaccidionDependencyDirectory={target}",
+                    "accidionCollectDependencies"]
+            if paths := os.getenv("ACCIDION_GRADLE_JDK_PATHS"):
+                args.insert(len(tool), f"-Porg.gradle.java.installations.paths={paths}")
+            run(args, cwd=root, log=log, timeout=timeout, env=env, progress="Gradle dependency resolution")
             try:
-                run(tree_args, cwd=root, log=log, timeout=timeout)
+                run([*args[:-1], "accidionDependencyPaths"], cwd=root, log=log,
+                    timeout=timeout, env=env, progress="Gradle dependency graph")
             except Exception as error:
-                diagnostic(f"{family} dependency paths unavailable ({type(error).__name__})")
-        except (OSError, RuntimeError, subprocess.SubprocessError) as error:
+                diagnostic(f"gradle dependency paths unavailable ({type(error).__name__})")
+        except (OSError, RuntimeError, subprocess.SubprocessError, ValueError, KeyError, ElementTree.ParseError) as error:
             failure = f"{family} dependency resolution failed for {root.relative_to(project)}: {error}"
+            if family == "maven":
+                failure += ". See run.log for Maven output and stack traces"
             diagnostic(failure)
             failures.append(failure)
     if failures:
         raise RuntimeError("; ".join(failures))
+    return maven_inventory
+
+
+def include_maven_inventory(components, inventory):
+    """Use Maven's resolved coordinates when an archive has no usable package metadata."""
+    known = {row.get("purl", "") for row in components.values()}
+    for group, artifact, version, classifier, kind in sorted(inventory):
+        base = f"pkg:maven/{quote(group, safe='')}/{quote(artifact, safe='')}@{quote(version, safe='')}"
+        qualifiers = []
+        if classifier:
+            qualifiers.append(f"classifier={quote(classifier, safe='')}")
+        if kind != "jar":
+            qualifiers.append(f"type={quote(kind, safe='')}")
+        purl = base + ("?" + "&".join(qualifiers) if qualifiers else "")
+        if purl in known or (not qualifiers and base + "?type=jar" in known):
+            continue
+        components[purl] = {"type": "library", "bom-ref": purl, "group": group,
+                            "name": artifact, "version": version, "purl": purl}
+        known.add(purl)
 
 
 def maven_trees(path):
@@ -510,31 +856,45 @@ def maven_trees(path):
     decoder = json.JSONDecoder()
     while data:
         tree, offset = decoder.raw_decode(data)
-        yield tree
+        if isinstance(tree, list):
+            yield from tree
+        else:
+            yield tree
         data = data[offset:].lstrip()
 
 
-def gradle_source_label(project, source, coordinate):
-    # Version catalogs and computed declarations fall back to the build file.
-    literal = re.compile(r"\s*\w+\s*(?:\(\s*|\s+)['\"]" + re.escape(coordinate) + r"(?=[:'\"])")
+def gradle_source_label(project, source, coordinate, *, project_dependency=False):
+    # Require a unique literal in a dependencies block. Dynamic declarations have no verified line.
+    argument = re.escape(coordinate)
+    if project_dependency:
+        argument = r"""project\s*\(\s*['"]""" + argument + r"""['"]\s*\)"""
+    else:
+        argument = r"""['"]""" + argument + r"""(?=[:'"])"""
+    literal = re.compile(r"\s*\w+\s*(?:\(\s*|\s+)" + argument)
     try:
-        lines = (project / source).read_text(encoding="utf-8-sig").splitlines()
+        content = (project / source).read_text(encoding="utf-8-sig")
     except (OSError, UnicodeError):
-        return source
-    matches = [number for number, content in enumerate(lines, 1) if literal.match(content)]
-    return source_label(source, matches[0]) if len(matches) == 1 else source
-
-
-def maven_declaration_lookup():
-    @functools.cache
-    def find_poms(root):
-        return tuple(root.rglob("pom.xml"))
-
-    return functools.cache(functools.partial(find_maven_declaration, find_poms=find_poms))
+        return None
+    # Keep line offsets while excluding block comments.
+    content = re.sub(r"/\*.*?\*/", lambda match: re.sub(r"[^\n]", " ", match[0]), content, flags=re.S)
+    block = None
+    depth = 0
+    matches = []
+    for number, raw in enumerate(content.splitlines(), 1):
+        line = raw.split("//", 1)[0]
+        if re.match(r"\s*dependencies\s*\{", line):
+            block = depth
+        if block is not None and literal.match(line):
+            matches.append(number)
+        structure = re.sub(r"""(['"]).*?\1""", "", line)
+        depth += structure.count("{") - structure.count("}")
+        if block is not None and depth <= block:
+            block = None
+    return source_label(source, matches[0]) if len(matches) == 1 else None
 
 
 def dependency_contexts(project, builds, deps, diagnostic, poms, *,
-                        maven_reports=None, declaration_lookup=find_maven_declaration):
+                        maven_reports=None):
     modules = defaultdict(list)
     for pom in poms:
         try:
@@ -543,50 +903,64 @@ def dependency_contexts(project, builds, deps, diagnostic, poms, *,
             modules[group, root.findtext("{*}artifactId")].append(pom)
         except (OSError, ElementTree.ParseError):
             continue
-    contexts = defaultdict(set)
-    declarations = {}
+
+    paths = defaultdict(list)
+
+    @functools.cache
+    def declaration(pom, coordinate, version):
+        name, start, end = find_maven_declaration(project, coordinate, version, declaration_pom=pom)
+        return source_label(name, start, end) if name else None
+
+    def add(index, family, source, chain, declared, configuration=None, project_index=None):
+        coordinate, version = chain[-1]
+        entry = {
+            "build": index, "family": family,
+            "module": str(Path(source).parent.as_posix()) if source else None,
+            "buildFile": source, "declaration": declared, "chain": chain,
+            "configuration": configuration, "projectIndex": project_index,
+        }
+        if entry not in paths[coordinate, version]:
+            paths[coordinate, version].append(entry)
+
     for index, (family, root, _) in enumerate(builds):
         target = deps / str(index)
         try:
             if family == "gradle":
                 file = deps.parent / f"gradle-dependency-paths-{index}.json"
                 for row in json.loads(file.read_text(encoding="utf-8")):
-                    if source := project_source(root / row["source"], project):
-                        key = source, row["direct"]
-                        if key not in declarations:
-                            declarations[key] = gradle_source_label(project, *key)
-                        contexts[row["component"], row["version"]].add(
-                            (row["kind"], row["direct"], row["directVersion"], declarations[key]))
+                    source = project_source(root / row["source"], project)
+                    chain = [tuple(node) for node in row["chain"]]
+                    add(index, family, source, chain,
+                        gradle_source_label(project, source, row["requested"], project_dependency=row.get("requestedProject", False))
+                        if source and row["requested"] else None,
+                        row["configuration"], row.get("projectIndex"))
                 continue
 
             tree = target / "maven-dependency-tree.json"
-            trees = maven_trees(tree) if maven_reports is None else maven_reports.get(tree)
+            trees = MavenTreeReport(tree) if maven_reports is None else maven_reports.get(tree)
             if trees is None:
                 diagnostic(f"{family} dependency path evidence unavailable (FileNotFoundError)")
                 continue
             for data in trees:
                 candidates = [pom for pom in modules[data.get("groupId"), data.get("artifactId")]
                               if pom.is_relative_to(root)]
-                pom = candidates[0] if len(candidates) == 1 else root / "pom.xml"
+                pom = candidates[0] if len(candidates) == 1 else None
+                source = project_source(pom, project)
+                module = (f"{data['groupId']}:{data['artifactId']}", data["version"])
                 for direct in data.get("children") or []:
                     coordinate = f"{direct['groupId']}:{direct['artifactId']}"
-                    version = direct["version"]
-                    key = pom, coordinate, version
-                    if key not in declarations:
-                        _, start, end = declaration_lookup(
-                            pom.parent, coordinate, version, declaration_pom=pom)
-                        declarations[key] = source_label(pom.relative_to(project).as_posix(), start, end)
-                    nodes = [(direct, "Direct")]
-                    while nodes:
-                        node, kind = nodes.pop()
-                        component = f"{node['groupId']}:{node['artifactId']}"
-                        contexts[component, node["version"]].add((kind, coordinate, version, declarations[key]))
-                        nodes.extend((child, "Transitive") for child in node.get("children") or [])
-            if maven_reports is not None and trees.error is not None:
+                    declared = declaration(pom, coordinate, direct["version"]) if pom else None
+                    pending = [(direct, [module])]
+                    while pending:
+                        node, ancestors = pending.pop()
+                        chain = [*ancestors, (f"{node['groupId']}:{node['artifactId']}", node["version"])]
+                        add(index, family, source, chain, declared)
+                        pending.extend((child, chain) for child in reversed(node.get("children") or []))
+            if trees.error is not None:
                 diagnostic(f"{family} dependency path evidence unavailable ({trees.error})")
         except (OSError, ValueError, TypeError, AttributeError, KeyError) as error:
             diagnostic(f"{family} dependency path evidence unavailable ({type(error).__name__})")
-    return {key: sorted(values) for key, values in contexts.items()}
+    return paths
 
 
 class MavenTreeReport:
@@ -604,89 +978,116 @@ class MavenTreeReport:
         return iter(self.trees)
 
 
-def index_maven_dependencies(trees):
-    paths = defaultdict(dict)
-    for tree in trees:
-        pending = [(tree, ())]
-        while pending:
-            node, ancestors = pending.pop()
-            try:
-                coordinate = f"{node.get('groupId')}:{node.get('artifactId')}"
-                version = node.get("version")
-                chain = (*ancestors, (coordinate, version))
-                if ancestors:
-                    paths[coordinate, version][chain] = None
-                pending.extend((child, chain) for child in reversed(node.get("children") or []))
-            except (TypeError, AttributeError):
-                # Keep paths visited before malformed data, as the report walk did.
-                break
-    return paths
+def archive_carriers(locations, deps, dependency_paths):
+    """Match only artifacts staged under a build index in repository layout."""
+    found = set()
+    for location in locations:
+        normalized = location.replace(chr(92), "/")
+        prefix = deps.as_posix().rstrip("/") + "/"
+        if normalized.startswith(prefix):
+            normalized = normalized[len(prefix):]
+        normalized = normalized.lstrip("/")
+        archive = re.search(r"(?i)\.jar(?=$|[/!:])", normalized)
+        if not archive:
+            continue
+        parts = normalized[:archive.end()].split("/")
+        if len(parts) < 5 or not parts[0].isdigit():
+            continue
+        build = int(parts[0])
+        # Both module layouts insert four path segments before the repository layout.
+        group_start = {"gradle-modules": 5, "maven-modules": 5}.get(parts[1], 1)
+        artifact, version, filename = parts[-3:]
+        group = ".".join(parts[group_start:-3])
+        coordinate = f"{group}:{artifact}"
+        if (group and (filename == f"{artifact}-{version}.jar" or filename.startswith(f"{artifact}-{version}-"))
+                and any(path["build"] == build for path in dependency_paths.get((coordinate, version), ()))):
+            project_index = int(parts[2]) if parts[1] == "gradle-modules" and parts[2].isdigit() else None
+            configuration = parts[3] if project_index is not None else None
+            found.add((build, coordinate, version, project_index, configuration))
+    return found
 
 
-def enrich_maven_finding(issue, project, dependency_index, declaration_lookup=find_maven_declaration):
-    coordinate = issue.get("maven_coordinate")
+def enrich_dependency_finding(issue, evidence, dependency_paths, deps, target):
+    package = terminal_package(issue, evidence.get("package"))
+    coordinate, version = package[1:3] if package and package[0] == "maven" else (None, None)
+    if not package and (native_coordinate := issue.get("maven_coordinate")):
+        coordinate, _, version = native_coordinate.rpartition(":")
+    locations = evidence.get("locations", [])
+    nested = any(re.search(r"(?i)\.jar[!/:].*\.jar(?:$|[/!:])", path) for path in locations)
+    carriers = archive_carriers(locations, deps, dependency_paths) if target != "container" else set()
+    packaged = evidence.get("shaded") or nested
+    if not coordinate and len(carriers) == 1 and not packaged and issue["scanner_name"] == NAMES["dependency-check"]:
+        artifact = evidence.get("artifactName")
+        if artifact and any(path.replace(chr(92), "/").endswith(f"/{artifact}") for path in locations):
+            _, coordinate, version, _, _ = next(iter(carriers))
+            issue.update(maven_coordinate=f"{coordinate}:{version}", installed_version=version,
+                         affected_dependency=coordinate)
+            issue["evidence_limitations"].pop("installed_version", None)
+    different = [carrier for carrier in carriers if carrier[1:3] != (coordinate, version)]
 
-    if not coordinate:
-        component = issue.get("affected_dependency") or ""
-        if component.count(":") == 1:
-            coordinate = component
+    def graph_routes(artifact):
+        build, name, installed, project_index, configuration = artifact
+        return [path for path in dependency_paths[name, installed] if path["build"] == build
+                and (project_index is None or path["projectIndex"] == project_index
+                     and path["configuration"] == configuration)]
+    paths = []
+    if packaged:
+        issue["packaged_dependency"] = "Shaded JAR" if evidence.get("shaded") else "Embedded JAR"
+        issue["containing_artifacts"] = sorted({f"{carrier[1]}:{carrier[2]}" for carrier in different})
+        for carrier in different:
+            paths.extend(graph_routes(carrier))
+    elif coordinate and target != "container":
+        # A different staged archive without explicit packaging evidence is ambiguous.
+        if carriers:
+            for artifact in carriers:
+                if artifact[1:3] == (coordinate, version):
+                    paths.extend(graph_routes(artifact))
+        else:
+            paths = dependency_paths.get((coordinate, version), ())
 
-    version = issue.get("installed_version")
-
-    if not coordinate or not version:
-        return
-
-    if coordinate.count(":") == 2:
-        coordinate = coordinate.rsplit(":", 1)[0]
-
-    paths = dependency_index.get((coordinate, version))
+    if locations:
+        issue["scanner_artifact_locations"] = locations
+    if artifact_name := evidence.get("artifactName"):
+        issue["scanner_artifact_name"] = artifact_name
+    limits = issue["evidence_limitations"]
     if not paths:
+        limits["dependency_path"] = (
+            "Container package evidence cannot establish the application build path." if target == "container"
+            else "The containing artifact could not be tied to a resolved Maven or Gradle graph." if packaged
+            else "No matching resolved Maven or Gradle coordinate and version was established. Check build resolution diagnostics and run dependency verification."
+        )
         return
 
-    issue["dependency_chains"] = [
-        " -> ".join(f"{component}:{installed}" for component, installed in chain)
-        for chain in paths
-    ]
-
-    types = {
-        "Direct" if len(chain) == 2 else "Transitive"
-        for chain in paths
-    }
-
-    issue["dependency_type"] = (
-        next(iter(types)) if len(types) == 1
-        else "Direct and Transitive"
-    )
-
-    if len(paths) != 1:
-        return
-
-    chain = next(iter(paths))
-
-    if len(chain) <= 2:
-        return
-
-    parent, parent_version = chain[-2]
-    direct, direct_version = chain[1]
-
-    issue["parent_dependency"] = parent
-    issue["parent_version"] = parent_version
-    issue["direct_dependency"] = direct
-    issue["direct_dependency_version"] = direct_version
-
-    source, start, end = declaration_lookup(project, direct, direct_version)
-
-    if source and start and end:
-        issue["direct_dependency_source_file"] = source
-        issue["direct_dependency_start_line"] = start
-        issue["direct_dependency_end_line"] = end
-
-    issue["dependency_remediation"] = (
-        f"Review and update {direct} "
-        "to a compatible version that resolves the vulnerable "
-        "transitive dependency. Verify the resolved version, "
-        "rebuild, test and rerun the security scan."
-    )
+    paths = sorted({json.dumps(path, sort_keys=True): path for path in paths}.values(),
+                   key=lambda path: (path["build"], path["module"] or "", str(path["chain"]), path["configuration"] or ""))
+    issue["dependency_paths"] = paths
+    issue["dependency_chains"] = list(dict.fromkeys(
+        " -> ".join(f"{name}:{version}" if version else name for name, version in path["chain"]) for path in paths
+    ))
+    issue["dependency_type"] = " / ".join(sorted({
+        "Direct" if len(path["chain"]) == 2 else "Transitive" for path in paths
+    }))
+    if packaged:
+        issue["dependency_type"] = f"{issue['packaged_dependency']} via {issue['dependency_type'].lower()} carrier"
+    direct = {tuple(path["chain"][1]) for path in paths}
+    if len(direct) == 1:
+        issue["direct_dependency"], issue["direct_dependency_version"] = next(iter(direct))
+    parents = {tuple(path["chain"][-2]) for path in paths if len(path["chain"]) > 2}
+    if len(parents) == 1 and all(len(path["chain"]) > 2 for path in paths):
+        issue["parent_dependency"], issue["parent_version"] = next(iter(parents))
+    declarations = {path["declaration"] for path in paths}
+    if None in declarations:
+        limits["dependency_declaration"] = (
+            "At least one graph path has no unique literal declaration in its module build file. "
+            "Check inherited POMs, profiles, Gradle version catalogs, and convention plugins."
+        )
+    if len(declarations) == 1 and None not in declarations:
+        source, _, lines = next(iter(declarations)).rpartition(":")
+        start, _, end = lines.partition("-")
+        issue.update(source_file=source, relative_file_path=source, affected_filename=Path(source).name,
+                     start_line=int(start), end_line=int(end or start))
+        for field in ("source_file", "relative_file_path", "affected_filename", "start_line", "end_line"):
+            limits.pop(field, None)
 
 
 def scanner_selection(value):
@@ -719,7 +1120,7 @@ def args_for(argv=None):
     def directory_path(value):
         return Path(nonempty(value))
 
-    parser = argparse.ArgumentParser(prog="security-scan.sh", description=__doc__,
+    parser = argparse.ArgumentParser(prog="bash ./security-scan.sh", description=__doc__,
                                      allow_abbrev=False, add_help=False)
     parser.add_argument("-h", "--help", action="store_true", help="Show this help message and exit")
     parser.add_argument("--project-path", type=directory_path, default=Path.cwd(),
@@ -821,6 +1222,26 @@ def protect_project_reports(project):
             raise ValueError("Git ignore rules override the local report exclusions")
 
 
+def hold_report_directory(path, stack):
+    identity = safe_report_path(path, stat.S_ISDIR)
+    if identity is not None and sys.platform.startswith("linux"):
+        identity = os.open(path, os.O_PATH | os.O_DIRECTORY | os.O_NOFOLLOW)
+        stack.callback(os.close, identity)
+    if not report_directory_matches(path, identity):
+        raise ValueError(f"Report directory changed during preparation: {path}")
+    return identity
+
+
+def report_directory_matches(path, identity):
+    expected = os.fstat(identity) if isinstance(identity, int) else identity
+    current = safe_report_path(path, stat.S_ISDIR)
+    return current is not None and expected is not None and os.path.samestat(expected, current)
+
+
+def report_directory_path(path, identity):
+    return Path(f"/proc/self/fd/{identity}") if isinstance(identity, int) else path
+
+
 def prepare_project_reports(project, home, stack):
     # Keep the kernel lock outside the worktree and release it even on scan errors.
     key = hashlib.sha256(os.fsencode(os.path.normcase(project))).hexdigest()
@@ -846,8 +1267,9 @@ def prepare_project_reports(project, home, stack):
         raise ValueError(f"Project reports cannot be written to a separate Git repository: {destination}")
     protect_project_reports(project)
     destination.mkdir(exist_ok=True)
-    identity = safe_report_path(destination, stat.S_ISDIR)
-    outputs = [destination / name for name in GENERATED_REPORTS]
+    identity = hold_report_directory(destination, stack)
+    output_dir = report_directory_path(destination, identity)
+    outputs = [output_dir / name for name in GENERATED_REPORTS]
     for output in outputs:
         safe_report_path(output, stat.S_ISREG)
     for output in reversed(outputs):
@@ -856,47 +1278,46 @@ def prepare_project_reports(project, home, stack):
 
 
 def export_project_reports(destination, identity, report_dir, statuses, *, project_identity=None):
-    project = destination.parent
-    if project_identity is not None:
-        current_project = safe_report_path(project, stat.S_ISDIR)
-        if (current_project is None or not os.path.samestat(project_identity, current_project)
-                or project.resolve(strict=True) != project):
-            raise ValueError(f"Application directory changed during the scan: {project}")
-        # Recheck tracked paths in case the Git index changed during the scan.
-        protect_project_reports(project)
+    with ExitStack() as publication:
+        project = destination.parent
+        if project_identity is not None:
+            if (not report_directory_matches(project, project_identity)
+                    or project.resolve(strict=True) != project):
+                raise ValueError(f"Application directory changed during the scan: {project}")
+            # Recheck tracked paths in case the Git index changed during the scan.
+            protect_project_reports(project)
 
-    current = safe_report_path(destination, stat.S_ISDIR)
-    if current is None and project_identity is not None:
-        # The caller still holds the original project lock. Only recover an absent
-        # directory in the same application, never adopt a replacement directory.
-        destination.mkdir(mode=0o700)
         current = safe_report_path(destination, stat.S_ISDIR)
-        identity = current
-    if current is None or not os.path.samestat(identity, current):
-        raise ValueError(f"Project report directory changed during the scan: {destination}")
-    if os.path.lexists(destination / ".git"):
-        raise ValueError(f"Project reports cannot be written to a separate Git repository: {destination}")
-    scanner_reports = [
-        Path(path).name
-        for entry in statuses.values() if entry["status"] == "success"
-        for path in (entry["report"], *entry.get("additionalReports", ())) if path
-    ]
-    # Stage every sanitized report before publication and publish the summary last.
-    with tempfile.TemporaryDirectory(prefix=".accidion-export-", dir=destination) as directory:
-        staging = Path(directory)
-        names = [*scanner_reports]
-        if safe_report_path(report_dir / DASHBOARD, stat.S_ISREG) is not None:
-            names.append(DASHBOARD)
-        names.append("security-summary.json")
-        for name in names:
-            shutil.copyfile(report_dir / name, staging / name)
-        current = safe_report_path(destination, stat.S_ISDIR)
-        if current is None or not os.path.samestat(identity, current):
-            raise ValueError(f"Project report directory changed while staging reports: {destination}")
-        for name in names:
-            safe_report_path(destination / name, stat.S_ISREG)
-        for name in names:
-            (staging / name).replace(destination / name)
+        if current is None and project_identity is not None:
+            # The caller still holds the original project lock. Only recover an absent
+            # directory in the same application, never adopt a replacement directory.
+            destination.mkdir(mode=0o700)
+            identity = hold_report_directory(destination, publication)
+        if not report_directory_matches(destination, identity):
+            raise ValueError(f"Project report directory changed during the scan: {destination}")
+        output_dir = report_directory_path(destination, identity)
+        if os.path.lexists(output_dir / ".git"):
+            raise ValueError(f"Project reports cannot be written to a separate Git repository: {destination}")
+        scanner_reports = [
+            Path(path).name
+            for entry in statuses.values() if entry["status"] == "success"
+            for path in (entry["report"], *entry.get("additionalReports", ())) if path
+        ]
+        # Stage every sanitized report before publication and publish the summary last.
+        with tempfile.TemporaryDirectory(prefix=".accidion-export-", dir=output_dir) as directory:
+            staging = Path(directory)
+            names = [*scanner_reports]
+            if safe_report_path(report_dir / DASHBOARD, stat.S_ISREG) is not None:
+                names.append(DASHBOARD)
+            names.append("security-summary.json")
+            for name in names:
+                shutil.copyfile(report_dir / name, staging / name)
+            if not report_directory_matches(destination, identity):
+                raise ValueError(f"Project report directory changed while staging reports: {destination}")
+            for name in names:
+                safe_report_path(output_dir / name, stat.S_ISREG)
+            for name in names:
+                (staging / name).replace(output_dir / name)
 
 
 def execute(options, system, arch, *, in_memory_preview=False):
@@ -1038,7 +1459,7 @@ def execute_with_reports(options, system, arch, stack, *, in_memory_preview=Fals
 
     if not options.setup_only:
         try:
-            project_identity = safe_report_path(project, stat.S_ISDIR)
+            project_identity = hold_report_directory(project, stack)
             destination, report_identity = prepare_project_reports(project, home, stack)
         except (OSError, ValueError, subprocess.SubprocessError) as error:
             raise ValueError(f"Project report export could not be prepared: {error}") from error
@@ -1052,7 +1473,6 @@ def execute_with_reports(options, system, arch, stack, *, in_memory_preview=Fals
     statuses = {}
     issues = []
     terminal_metadata = []
-    contexts = {}
     diagnostics = []
 
     def emit(message, *, quiet=False):
@@ -1086,11 +1506,16 @@ def execute_with_reports(options, system, arch, stack, *, in_memory_preview=Fals
         emit(scanner_progress_message(label, status, duration, count, unit,
                                       brief(reason, 220) if long_reason else reason), quiet=status == "running")
 
+    def write_diagnostics(log):
+        log.seek(0)
+        with live_log.open("a", encoding="utf-8") as output:
+            output.write("\n=== Scanner diagnostics ===\n")
+            output.write(redactor.text(log.read()))
+
     issue_ids = Counter()
-    declaration_lookup = maven_declaration_lookup()
-    maven_index = {}
+    dependency_paths = {}
     maven_reports = {}
-    maven_index_duration = None
+    dependency_index_duration = None
     vulnerability_caches = {}
 
     def vulnerability_cache(scanner, location):
@@ -1104,8 +1529,21 @@ def execute_with_reports(options, system, arch, stack, *, in_memory_preview=Fals
         path.mkdir(parents=True, exist_ok=True, mode=0o700)
         return path
 
+    scratch_parent = report_dir
+    short_root = windows_short_root(cache, report_dir, project, os.environ) if system == "windows" else None
+    if short_root:
+        # The isolated Windows work directory uses the same owner-only ACL as private reports.
+        safe_report_path(short_root, stat.S_ISDIR)
+        short_root.mkdir(exist_ok=True)
+        if len(str(cache)) > 115:
+            cache = short_root / "tools"
+            safe_report_path(cache, stat.S_ISDIR)
+            if cache.resolve() != cache or cache.is_relative_to(project):
+                raise ValueError("The short Windows tool cache must be outside the application and cannot be redirected.")
+        scratch_parent = private_run_path(short_root)
+        stack.callback(shutil.rmtree, scratch_parent, ignore_errors=True)
     with (
-        tempfile.TemporaryDirectory(prefix="scanner-state-", dir=report_dir) as scanner_state,
+        tempfile.TemporaryDirectory(prefix="scanner-state-", dir=scratch_parent) as scanner_state,
         tempfile.TemporaryFile(mode="w+", dir=report_dir, encoding="utf-8", errors="replace") as log,
     ):
         installer = Installer(system, arch, cache, not options.no_install, log)
@@ -1122,17 +1560,36 @@ def execute_with_reports(options, system, arch, stack, *, in_memory_preview=Fals
             "status": "installed" if os.getenv("ACCIDION_PYTHON_BOOTSTRAPPED") else "reused",
             "version": ".".join(map(str, sys.version_info[:3])),
         }
+        def validate_prerequisite(name, label):
+            command = installer.ensure(name, on_install=lambda: emit(f"{label}: INSTALLING"))
+            record = installer.records[name]
+            if command is not None:
+                print(f"{label}: validated version {record['version']}", file=log)
+            elif record["status"] == "installation_failed":
+                emit(f"{label}: FAILED (automatic installation or validation failed)")
+            else:
+                emit(f"{label}: WARNING (missing or incompatible, installation disabled)")
+            return command
+
+        print(f"Python: validated version {installer.records['python']['version']}", file=log)
         refresh_windows_path()
-        installer.ensure("git")
-        java = installer.ensure("java") if (
-            dependency_work and (java_needed or options.setup_only)
-        ) else None
+        validate_prerequisite("git", "Git")
+        java = None
+        if dependency_work and (java_needed or options.setup_only):
+            java = validate_prerequisite("java", "Java")
         builds = []
         for family, directories in (
             roots.items() if dependency_work else ()
         ):
             name = "mvn" if family == "maven" else "gradle"
             for root in directories:
+                if family == "gradle" and java:
+                    try:
+                        installer.ensure_gradle_jdk(root)
+                    except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as error:
+                        print(f"Gradle Java toolchain: {error}", file=log)
+                        write_diagnostics(log)
+                        raise RuntimeError("Gradle Java toolchain: FAILED. See " + str(live_log)) from error
                 wrapper = wrapper_for(root, family, system)
                 # Wrapper version probes can provision a distro. Setup-only and no-install
                 # never invoke wrappers as part of preflight.
@@ -1152,7 +1609,12 @@ def execute_with_reports(options, system, arch, stack, *, in_memory_preview=Fals
                 installer.records[name] = {"status": "skipped", "reason": reason}
                 tools[name] = None
             else:
-                tools[name] = installer.ensure(name)
+                label = NAMES.get(name, "Syft")
+                tools[name] = installer.ensure(name, on_install=lambda label=label: emit(f"[{label}] Installing"))
+        dotnet, dotnet_env = None, {}
+        if tools["dependency-check"]:
+            dotnet, dotnet_env = installer.ensure_dotnet(
+                tools["dependency-check"], Path(scanner_state), lambda: emit("[.NET 8] Installing"))
         for name, record in installer.records.items():
             if record["status"] in {"unavailable", "installation_failed"}:
                 print(f"{name}: {record['reason']}", file=log)
@@ -1218,6 +1680,8 @@ def execute_with_reports(options, system, arch, stack, *, in_memory_preview=Fals
                     stage_started = time.perf_counter()
                     if name == "gitleaks":
                         redactor.add(capture_secrets(report))
+                    if name == "dependency-check":
+                        restore_application_archive_paths(report, work / "application-archives", project)
                     output = report_dir / native.name
                     write_json(output, redactor.data(report, native=True))
                     processing["sanitizeAndWriteSeconds"] = round(time.perf_counter() - stage_started, 3)
@@ -1233,20 +1697,22 @@ def execute_with_reports(options, system, arch, stack, *, in_memory_preview=Fals
                         entry["inventoryCount"] = len(report.get("components", []))
 
                     else:
-                        maven_enrichment = name in {"dependency-check", "grype"}
-                        kwargs = {"terminal": True, "declaration_lookup": declaration_lookup} if maven_enrichment else {}
+                        dependency_enrichment = name in {"dependency-check", "grype"}
+                        kwargs = {"terminal": True} if dependency_enrichment else {}
                         diagnostic(f"{label} | Normalizing {native_count} findings")
-                        if maven_enrichment:
-                            diagnostic(f"{label} | Enriching Maven dependency evidence during normalization")
+                        if dependency_enrichment:
+                            diagnostic(f"{label} | Enriching dependency evidence during normalization")
                         stage_started = time.perf_counter()
                         enrichment_seconds = 0
                         next_update = stage_started + 5
                         processed = 0
                         for processed, item in enumerate(NORMALIZE[name](report, project, **kwargs), 1):
                             evidence = item.pop("_terminal", {})
-                            if maven_enrichment:
+                            if source_evidence := evidence.get("sourceLocation"):
+                                item["scanner_source_location"] = source_evidence
+                            if dependency_enrichment:
                                 enrichment_started = time.perf_counter()
-                                enrich_maven_finding(item, project, maven_index, declaration_lookup)
+                                enrich_dependency_finding(item, evidence, dependency_paths, deps, target)
                                 enrichment_seconds += time.perf_counter() - enrichment_started
                             item = redactor.data(item)
                             item["issue_id"] = issue_identifier(item)
@@ -1267,7 +1733,7 @@ def execute_with_reports(options, system, arch, stack, *, in_memory_preview=Fals
                                 next_update = now + 5
                         elapsed = time.perf_counter() - stage_started
                         processing["normalizeSeconds"] = round(elapsed - enrichment_seconds, 3)
-                        if maven_enrichment:
+                        if dependency_enrichment:
                             processing["mavenEnrichmentSeconds"] = round(enrichment_seconds, 3)
                         diagnostic(f"{label} | Processed {processed}/{native_count} findings in {elapsed:.2f}s")
                     if reason := report_error(name, report):
@@ -1288,6 +1754,8 @@ def execute_with_reports(options, system, arch, stack, *, in_memory_preview=Fals
             if problems and entry["nativeFindingCount"] == 0:
                 entry["nativeFindingCount"] = None
                 entry["findingCount"] = None
+            if name == "dependency-check":
+                entry["coverageComplete"] = not problems
             entry.update(status="failed" if problems else "success",
                          reason=redactor.text("; ".join(problems)) if problems else None)
             entry["completedAt"] = datetime.now(timezone.utc).isoformat()
@@ -1299,28 +1767,35 @@ def execute_with_reports(options, system, arch, stack, *, in_memory_preview=Fals
                 print(f"{label}: {entry['reason']}", file=log)
             log.flush()
 
-        def invoke(cmd, *args, accepted=(0,), env=None):
+        def invoke(cmd, *args, accepted=(0,), env=None, command_timeout=None, phase=None):
             print(f"\n--- {Path(cmd[0]).name} ---", file=log, flush=True)
             scanner_env = {**os.environ, **(env if env is not None else installer.scratch_env)}
-            run([*cmd, *args], cwd=project, log=log, accepted=accepted, env=scanner_env, timeout=timeout)
+            label = next((NAMES.get(name, "Syft") for name, tool in tools.items() if tool is cmd), Path(cmd[0]).stem)
+            run([*cmd, *args], cwd=project, log=log, accepted=accepted, env=scanner_env,
+                timeout=timeout if command_timeout is None else command_timeout,
+                progress=f"{label} | {phase}" if phase else label)
 
-        with tempfile.TemporaryDirectory(prefix="work-", dir=report_dir) as directory:
+        with tempfile.TemporaryDirectory(prefix="work-", dir=scratch_parent) as directory:
             work = Path(directory)
             deps = work / "dependencies"
             deps.mkdir()
             resolution_error = None
             dependency_resolution_seconds = None
             resolved_dependencies = False
+            maven_inventory = set()
 
             def prepare_dependencies():
-                nonlocal resolution_error, resolved_dependencies, maven_index, maven_index_duration, dependency_resolution_seconds
+                nonlocal resolution_error, resolved_dependencies, dependency_paths, dependency_index_duration, dependency_resolution_seconds, maven_inventory
                 if resolved_dependencies:
                     return
                 resolved_dependencies = True
                 resolution_started = time.perf_counter()
                 try:
                     diagnostic("Preparing Maven/Gradle dependencies...")
-                    resolve_dependencies(project, builds, deps, log, diagnostics.append, timeout=timeout)
+                    maven_inventory = resolve_dependencies(
+                        project, builds, deps, log, diagnostics.append, timeout=timeout,
+                        env={**os.environ, **installer.scratch_env} if short_root else None,
+                    )
                     diagnostic("Dependency resolution completed.")
                 except (OSError, RuntimeError, subprocess.SubprocessError) as error:
                     resolution_error = str(error)
@@ -1331,29 +1806,26 @@ def execute_with_reports(options, system, arch, stack, *, in_memory_preview=Fals
                 if tree_paths:
                     started = time.perf_counter()
                     diagnostic(f"Maven | Loading {len(tree_paths)} dependency tree report(s)")
-                    exported = {}
                     for tree in tree_paths:
                         parsed = maven_reports[tree] = MavenTreeReport(tree)
-                        if resolution_error is not None:
-                            continue
                         try:
                             if parsed.error:
                                 diagnostics.append(f"Maven dependency tree export failed ({parsed.error})")
                                 continue
-                            # Preserve the existing exported tree and enrichment scope.
-                            data = redactor.data(parsed.trees[-1])
                             tree_report = report_dir / f"maven-dependency-tree-{tree.parent.name}.json"
-                            write_json(tree_report, data)
-                            exported[tree_report] = data
+                            data = redactor.data(parsed.trees)
+                            write_json(tree_report, data[0] if len(data) == 1 else data)
                             diagnostics.append("Maven dependency tree report generated")
                         except (OSError, ValueError, IndexError) as exc:
                             diagnostics.append(f"Maven dependency tree export failed ({type(exc).__name__})")
                     diagnostic(f"Maven | Prepared dependency tree reports in {time.perf_counter() - started:.3f}s")
-                    diagnostic("Maven | Indexing dependency chains")
-                    started = time.perf_counter()
-                    maven_index = index_maven_dependencies(exported[path] for path in sorted(exported))
-                    maven_index_duration = round(time.perf_counter() - started, 3)
-                    diagnostic(f"Maven | Indexed {len(maven_index)} dependency versions in {maven_index_duration:.3f}s")
+                started = time.perf_counter()
+                dependency_paths = dependency_contexts(
+                    project, builds, deps, diagnostics.append, files["maven"],
+                    maven_reports=maven_reports,
+                )
+                dependency_index_duration = round(time.perf_counter() - started, 3)
+                diagnostic(f"Maven/Gradle | Indexed {len(dependency_paths)} dependency versions in {dependency_index_duration:.3f}s")
 
             def dependency_check(cmd, out):
                 if not java:
@@ -1367,24 +1839,29 @@ def execute_with_reports(options, system, arch, stack, *, in_memory_preview=Fals
                         "--data", database, "--scan", deps,
                         "--exclude", "**/maven-dependency-tree.json",
                         "--exclude", "**/gradle-dependency-paths-*.json"]
-                for artifact in files["jars"]:
-                    args.extend(("--scan", artifact))
+                if files["jars"]:
+                    application_archives = work / "application-archives"
+                    stage_application_archives(project, files["jars"], application_archives)
+                    args.extend(("--scan", application_archives))
                 if nvd_mirror:
                     diagnostics.append("OWASP Dependency-Check uses a configured NVD JSON 2.0 feed")
                     args.extend(("--nvdDatafeed", nvd_mirror))
-                if key := os.getenv("NVD_API_KEY"):
-                    if not re.fullmatch(r"[a-zA-Z0-9-]+", key):
-                        raise ValueError("NVD_API_KEY contains unexpected characters")
-                    redactor.add([key])
-                    properties = work / "dependency-check.properties"
-                    properties.write_text(f"nvd.api.key={key}\n", encoding="ascii")
-                    args.extend(("--propertyfile", properties))
+                command_timeout = int(os.getenv("ACCIDION_DEPENDENCY_CHECK_TIMEOUT", "1800"))
+                if command_timeout < 1:
+                    raise ValueError("ACCIDION_DEPENDENCY_CHECK_TIMEOUT must be positive")
+                properties = work / "dependency-check.properties"
+                properties.write_text(dependency_check_settings(os.environ, redactor, dotnet), encoding="ascii")
+                args.extend(("--propertyfile", properties))
                 diagnostic("OWASP Dependency-Check: starting database update and dependency analysis...")
                 command_started = time.perf_counter()
                 if recover_dependency_check_lock(database):
                     print("Dependency-Check | Removed an orphaned update lock before scanning", file=log)
                 try:
-                    invoke(cmd, *args)
+                    dependency_check_attempts(
+                        lambda budget: invoke(cmd, *args, env={**installer.scratch_env, **dotnet_env},
+                                              command_timeout=budget, phase="Database update and analysis"),
+                        log, out, command_timeout, diagnostic,
+                    )
                 except (CommandTimeout, KeyboardInterrupt):
                     if recover_dependency_check_lock(database, wait_for_release=True):
                         print("Dependency-Check | Removed an orphaned update lock after scanning", file=log)
@@ -1415,6 +1892,7 @@ def execute_with_reports(options, system, arch, stack, *, in_memory_preview=Fals
                 components = {row.get("bom-ref") or row.get("purl"): row for row in report.get("components", [])}
                 for row in extra.get("components", []):
                     components.setdefault(row.get("bom-ref") or row.get("purl"), row)
+                include_maven_inventory(components, maven_inventory)
                 report["components"] = list(components.values())
                 references = {}
                 for item in (*report.get("dependencies", []), *extra.get("dependencies", [])):
@@ -1433,13 +1911,17 @@ def execute_with_reports(options, system, arch, stack, *, in_memory_preview=Fals
                 write_json(out, report)
 
             def run_grype(cmd, target, out, *extra):
-                database = vulnerability_cache("grype", Path(os.environ.get("GRYPE_DB_CACHE_DIR") or home / "grype-db"))
+                database = vulnerability_cache("grype", grype_cache_path(home, os.environ))
+                auto_update = os.environ.get("GRYPE_DB_AUTO_UPDATE", "true").lower() not in {"false", "0"}
+                free, required = check_grype_space(database, auto_update)
+                diagnostic(f"Grype | Database storage {free / GIB:.1f} GiB free "
+                           f"(minimum {required / GIB:.1f} GiB) at {database}")
                 # SQLite hydration can require gigabytes of temporary space. Use the
                 # cache filesystem so a small report or system temp filesystem is irrelevant.
                 with tempfile.TemporaryDirectory(prefix="grype-scratch-", dir=database) as scratch:
                     env = dict.fromkeys(("TMPDIR", "TEMP", "TMP", "SQLITE_TMPDIR"), scratch)
                     invoke(cmd, target, "-o", "json", "--file", out, *extra,
-                           env={**env, "GRYPE_DB_CACHE_DIR": str(database)})
+                           env={**env, "GRYPE_DB_CACHE_DIR": str(database)}, phase="Database check and scan")
 
             def grype_sbom(cmd, out):
                 syft_status = statuses["syft"]
@@ -1525,18 +2007,9 @@ def execute_with_reports(options, system, arch, stack, *, in_memory_preview=Fals
             execute_scan("syft", syft, setup or applicability["syft"])
             execute_scan("grype", grype, setup or applicability["grype"])
             execute_scan("checkov", checkov, setup or applicability["checkov"])
-            if java_needed and resolved_dependencies:
-                contexts = dependency_contexts(
-                    project, builds, deps, diagnostics.append, files["maven"],
-                    maven_reports=maven_reports, declaration_lookup=declaration_lookup,
-                )
-
         for message in diagnostics:
             print(message, file=log)
-        log.seek(0)
-        with live_log.open("a", encoding="utf-8") as output:
-            output.write("\n=== Scanner diagnostics ===\n")
-            output.write(redactor.text(log.read()))
+        write_diagnostics(log)
 
     summary = {"schemaVersion": 2, "applicationName": app_name, "scanStartedAt": started.isoformat(),
                "generatedAt": datetime.now(timezone.utc).isoformat(),
@@ -1552,7 +2025,8 @@ def execute_with_reports(options, system, arch, stack, *, in_memory_preview=Fals
                "installations": installer.records,
                "scanners": statuses,
                "vulnerabilityCaches": vulnerability_caches,
-               "mavenIndexDurationSeconds": maven_index_duration,
+               "mavenIndexDurationSeconds": dependency_index_duration,
+               "dependencyIndexDurationSeconds": dependency_index_duration,
                "toolVersions": {name: entry.get("version") for name, entry in installer.records.items()},
                "totalFindings": len(issues), "findingsBySeverity": dict(Counter(x["severity"] for x in issues)),
                "requiredScanners": sorted(policy),
@@ -1571,7 +2045,7 @@ def execute_with_reports(options, system, arch, stack, *, in_memory_preview=Fals
         name for name, entry in statuses.items() if entry["status"] != "skipped"
     }
     failed = (any(record["status"] in failures for name, record in installer.records.items()
-                   if name in required or name not in REPORTS)
+                   if name in required or (name not in REPORTS and (name != "dotnet" or options.setup_only)))
               or any(entry["status"] == "failed" for entry in statuses.values()))
     if not options.setup_only:
         unmet = sorted(name for name in policy if statuses[name]["status"] != "success")
@@ -1587,8 +2061,9 @@ def execute_with_reports(options, system, arch, stack, *, in_memory_preview=Fals
     dashboard_failed = False
     if not options.setup_only:
         try:
+            emit("[Reports] Generating security dashboard")
             write_dashboard(report_dir / DASHBOARD, summary, terminal_metadata, inventory, project,
-                            files, contexts, declaration_lookup, failed, redactor)
+                            files, failed, redactor)
         except (OSError, ValueError, TypeError, KeyError, RuntimeError) as error:
             print(f"Security dashboard generation failed: {redactor.text(str(error))}", file=sys.stderr)
             dashboard_failed = True
@@ -1603,13 +2078,14 @@ def execute_with_reports(options, system, arch, stack, *, in_memory_preview=Fals
     if options.verbose:
         emit("\nDiagnostics")
         for name, record in installer.records.items():
-            emit(f"  {name}: {record['status']} {record.get('version') or ''}".rstrip())
+            if name not in {"python", "git", "java"}:
+                emit(f"  {name}: {record['status']} {record.get('version') or ''}".rstrip())
         for message in diagnostics:
             emit(f"  {message}")
     if options.details or options.verbose:
         counts, review = terminal_summary(
-            issues, terminal_metadata, project, contexts, emit, details=options.details,
-            statuses=statuses, inventory=inventory, declaration_lookup=declaration_lookup,
+            issues, terminal_metadata, project, emit, details=options.details,
+            statuses=statuses, inventory=inventory,
         )
         emit("\n=== Security Summary ===")
         executions = Counter(entry["status"] for entry in statuses.values())
@@ -1669,6 +2145,9 @@ def windows_chrome():
 
 
 def windows_desktop_available():
+    if os.name != "nt":
+        return False
+
     import ctypes
     from ctypes import wintypes
 
@@ -1770,27 +2249,11 @@ def open_dashboard_in_chrome(path, system):
         return "Chrome: could not open Google Chrome"
 
 
-def dashboard_maven_modules(poms):
-    modules = defaultdict(list)
-    for pom in poms:
-        try:
-            root = ElementTree.parse(pom).getroot()
-        except (OSError, ElementTree.ParseError):
-            continue
-        group = root.findtext("{*}groupId") or root.findtext("{*}parent/{*}groupId")
-        artifact = root.findtext("{*}artifactId")
-        version = root.findtext("{*}version") or root.findtext("{*}parent/{*}version")
-        if all((group, artifact, version)):
-            modules[":".join(part.strip() for part in (group, artifact, version))].append(pom)
-    return {coordinate: paths[0] for coordinate, paths in modules.items() if len(paths) == 1}
-
-
-def dashboard_data(summary, metadata, inventory, project, files, contexts, declaration_lookup, failed):
+def dashboard_data(summary, metadata, inventory, project, files, failed):
     issues = summary["issues"]
     evidence = {row["issue_id"]: value for row, value in zip(issues, metadata, strict=True)}
     by_id = {row["issue_id"]: row for row in issues}
     module_roots = {file.parent for kind in ("maven", "gradle") for file in files[kind]}
-    maven_modules = dashboard_maven_modules(files["maven"])
     recipes, descriptions, chains, limitations, finding_text = [], [], [], [], []
     recipe_indices, description_indices, chain_indices, limitation_indices, text_indices = {}, {}, {}, {}, {}
     reported_project = str(summary["project"]).replace("\\", "/").rstrip("/")
@@ -1814,19 +2277,6 @@ def dashboard_data(summary, metadata, inventory, project, files, contexts, decla
                 return parent.relative_to(project).as_posix()
         return "Unavailable"
 
-    @functools.lru_cache(maxsize=None)
-    def saved_dependency_context(chain, component, version):
-        nodes = chain.split(" -> ")
-        pom = maven_modules.get(nodes[0])
-        if not pom or len(nodes) < 2 or nodes[-1] != f"{component}:{version}":
-            return None
-        parent, _, parent_version = nodes[1].rpartition(":")
-        if not parent or not parent_version:
-            return None
-        _, start, end = declaration_lookup(pom.parent, parent, parent_version, declaration_pom=pom)
-        location = source_label(pom.relative_to(project).as_posix(), start, end)
-        return ("Direct" if len(nodes) == 2 else "Transitive", parent, parent_version, location)
-
     def intern(value, items, indices):
         key = json.dumps(value, ensure_ascii=False, separators=(",", ":"))
         if key not in indices:
@@ -1835,17 +2285,14 @@ def dashboard_data(summary, metadata, inventory, project, files, contexts, decla
         return indices[key]
 
     def source_for(row):
-        path, start, end = evidence[row["issue_id"]].get("sourceLocation", (None, None, None))
-        reported = path or row["relative_file_path"] or row["source_file"]
-        display = application_source(reported) or reported
-        return display, start or row["start_line"], end or row["end_line"]
+        path = application_source(row["relative_file_path"] or row["source_file"])
+        return (path, row["start_line"], row["end_line"]) if path else (None, None, None)
 
     records = []
     for group in summary["uniqueFindings"]:
         rows = [by_id[issue_id] for issue_id in group["issueIds"]]
         primary = rows[0]
         package = None
-        dependency_contexts_for_group = {}
         component = version = relationship = None
         parents = []
         dependency = primary["scanner_name"] in {NAMES["dependency-check"], NAMES["grype"]}
@@ -1853,18 +2300,18 @@ def dashboard_data(summary, metadata, inventory, project, files, contexts, decla
                                        if (location := source_for(row))[0]))
         if dependency:
             package = terminal_package(primary, evidence[primary["issue_id"]].get("package"))
+            if not package and (coordinate := primary.get("maven_coordinate")):
+                component, _, installed = coordinate.rpartition(":")
+                package = ("maven", component, installed, ())
             package = package or ("reported", primary["affected_dependency"] or "Unknown package",
                                   primary["installed_version"], primary.get("scan_target"), primary["scanner_name"])
-            key = package[1:3]
-            context = contexts.get(key, ())
-            if not context and package[0] == "maven" and any(row.get("scan_target") != "container" for row in rows):
-                context = sorted({match for row in rows for chain in row["dependency_chains"] or []
-                                  if (match := saved_dependency_context(chain, *key))})
-            dependency_contexts_for_group = {key: context}
             component, related_locations, relationship, parents, version, steps, verification = (
-                dependency_remediation(package, rows, project, dependency_contexts_for_group, declaration_lookup))
+                dependency_remediation(package, rows, project))
             locations = list(dict.fromkeys([*locations, *related_locations]))
-            title = primary["issue_name"]
+            packaging = sorted({row["dependency_type"] for row in rows if row.get("packaged_dependency") and row["dependency_type"]})
+            if packaging:
+                relationship = " / ".join(packaging)
+            title = brief(primary["issue_name"], 115)
             problem = primary["issue_description"]
             risk = primary["security_impact"]
         else:
@@ -1879,7 +2326,29 @@ def dashboard_data(summary, metadata, inventory, project, files, contexts, decla
                 (path, row.get("direct_dependency_start_line"), row.get("direct_dependency_end_line"))
                 for row in rows if (path := application_source(row.get("direct_dependency_source_file")))
             )
+        if dependency:
+            command_locations.extend((path["buildFile"], None, None)
+                                     for row in rows for path in row.get("dependency_paths", ())
+                                     if path["buildFile"])
         commands = list(verification_commands(project, command_locations, package, primary["rule_id"]))
+        if dependency:
+            for row in rows:
+                for route in row.get("dependency_paths", ()):
+                    if not route["buildFile"]:
+                        continue
+                    working_file = [(route["buildFile"], None, None)]
+                    configuration = route["configuration"] or "runtimeClasspath"
+                    if route["family"] == "gradle" and configuration != "runtimeClasspath":
+                        commands.extend(verification_commands(
+                            project, working_file, package, primary["rule_id"], gradle_configuration=configuration,
+                        ))
+                    if row.get("packaged_dependency"):
+                        carrier, installed = route["chain"][-1]
+                        commands.extend(verification_commands(
+                            project, working_file, ("maven", carrier, installed), primary["rule_id"],
+                            gradle_configuration=configuration,
+                        ))
+            commands = list(dict.fromkeys(commands))
         recipe = intern({
             "steps": [step.replace("advisory IDs and links in --details", "advisory IDs and links below")
                       for step in steps if step],
@@ -1917,31 +2386,35 @@ def dashboard_data(summary, metadata, inventory, project, files, contexts, decla
             observations.append({
                 "id": row["issue_id"], "number": row["issue_number"], "name": row["issue_name"],
                 "scanner": row["scanner_name"], "severity": row["severity"], "rule": row["rule_id"],
-                "cves": row["cve_id"], "cwes": row["cwe_id"], "file": path, "artifact": row["affected_filename"],
+                "cves": row["cve_id"], "cwes": row["cwe_id"], "file": path,
+                "artifact": row.get("scanner_artifact_name") or proof.get("artifactName"),
                 "start": start, "end": end, "module": module, "packageLocations": package_paths,
                 "dependency": dependency,
                 "technology": technology(path) or ("Container image" if row.get("scan_target") == "container" else None),
                 "installed": row["installed_version"], "fixed": row["fixed_version"], "fixState": proof.get("fix_state"),
+                "advisoryFixes": row.get("advisory_fixed_versions", []),
                 "relationship": row["dependency_type"], "parent": parent,
+                "dependencyPaths": row.get("dependency_paths", []),
+                "containingArtifacts": row.get("containing_artifacts", []),
                 "chains": intern(row["dependency_chains"] or [], chains, chain_indices),
                 "references": row["reference_links"] or [], "locations": proof.get("locations", []),
+                "scannerSource": row.get("scanner_source_location") or proof.get("sourceLocation"),
                 "resource": proof.get("resource"), "purl": proof.get("package"), "target": row.get("scan_target"),
                 "description": description, "limitations": intern(row["evidence_limitations"], limitations, limitation_indices),
             })
 
-        if package and package[0] == "maven":
-            for relation, parent, parent_version, source in dependency_contexts_for_group.get((package[1], version), ()):
-                match = re.fullmatch(r"(.+?):([1-9]\d*)(?:-([1-9]\d*))?", source)
-                path = match[1] if match else source
-                start = int(match[2]) if match else None
-                end = int(match[3]) if match and match[3] else None
-                module = module_for(path)
-                label = ("Direct dependency" if relation == "Direct"
-                         else ":".join(filter(None, (parent, parent_version))))
-                scopes.add((module, label or "Parent unavailable"))
-                if relative := application_source(path):
-                    declarations.add((relation, ":".join(filter(None, (parent, parent_version))),
-                                      relative, start, end, module))
+        for row in rows:
+            for route in row.get("dependency_paths", ()):
+                module = route["module"] or "Unavailable"
+                parent = ":".join(filter(None, route["chain"][1]))
+                relation = "Direct" if len(route["chain"]) == 2 else "Transitive"
+                scopes.add((module, parent))
+                source = route["declaration"]
+                if source:
+                    match = re.fullmatch(r"(.+?):([1-9]\d*)(?:-([1-9]\d*))?", source)
+                    if match and (relative := application_source(match[1])):
+                        declarations.add((relation, parent, relative, int(match[2]),
+                                          int(match[3]) if match[3] else None, module))
         if dependency:
             locations = [item for item in locations if technology(item[0]) in {"Maven", "Gradle"}]
             declared_ranges = {(path, start, end or start) for _, _, path, start, end, _ in declarations}
@@ -1995,8 +2468,8 @@ def dashboard_data(summary, metadata, inventory, project, files, contexts, decla
     }
 
 
-def write_dashboard(path, summary, metadata, inventory, project, files, contexts, declaration_lookup, failed, redactor):
-    data = dashboard_data(summary, metadata, inventory, project, files, contexts, declaration_lookup, failed)
+def write_dashboard(path, summary, metadata, inventory, project, files, failed, redactor):
+    data = dashboard_data(summary, metadata, inventory, project, files, failed)
     # Escape HTML raw-text delimiters in inert JSON. The UI treats every value as text.
     payload = json.dumps(redactor.data(data), ensure_ascii=True, separators=(",", ":"))
     payload = payload.replace("<", r"\u003c").replace(">", r"\u003e").replace("&", r"\u0026")
@@ -2231,6 +2704,7 @@ for (const scanner of data.scanners) {
 
 const findings = data.findings;
 const scannerViews = data.scanners.map(scanner => scanner.name);
+const scannerNavigation = ["", ...scannerViews];
 let scannerView = "";
 function inScannerView(finding) {
   return !scannerView || finding.scanners.includes(scannerView);
@@ -2240,6 +2714,7 @@ function visibleObservations(finding) {
 }
 
 const searchText = findings.map(f => [f.title, f.package, f.version, ...f.ids, ...f.scanners, ...f.modules,
+  ...f.declarations.map(([, , path]) => path), ...f.locations.map(([path]) => path),
   ...f.observations.flatMap(o => [o.id, o.name, o.file, o.artifact, o.rule, o.resource, o.parent, ...(o.cves || [])])]
   .join(" ").toLowerCase());
 function options(id, values, all, translate = value => value) {
@@ -2339,13 +2814,15 @@ function observation(container, o) {
     ["Rule or advisory ID", o.rule], ["Related CVEs", o.cves], ["CWEs", o.cwes], ["Application module", o.module],
     ["Technology", o.technology],
     ...(!o.dependency || o.file || !o.packageLocations.length
-      ? [["Source location", !o.start && (o.relationship || "").includes("Transitive")
-          ? transitiveLocation : sourceLocation(o.file, o.start, o.end)]] : []),
+      ? [["Source location", sourceLocation(o.file, o.start, o.end)]] : []),
     ...(o.dependency && o.packageLocations.length ? [["Package location", o.packageLocations.join("\n")]] : []),
-    ...(!o.dependency && o.locations.length ? [["Scanner locations", o.locations]] : []),
+    ...(!o.dependency && o.scannerSource?.[0] ? [["Scanner location", sourceLocation(...o.scannerSource)]] : []),
     ["Affected artifact", o.artifact], ["Infrastructure resource", o.resource], ["Scan target", o.target], ["Package URL", o.purl],
     ["Installed version", o.installed], ["Scanner-reported fixed versions", o.fixed], ["Reported fix state", o.fixState],
-    ["Dependency type", o.relationship], ["Parent dependency", o.parent], ["Dependency chains", data.chains[o.chains].join("\n")],
+    ["Dependency type", o.relationship], ["Direct dependency", o.parent], ["Dependency chains", data.chains[o.chains].join("\n")],
+    ["Build graph modules", ordered(o.dependencyPaths.map(path => path.module || path.chain[0].filter(Boolean).join(":")))],
+    ["Module build files", ordered(o.dependencyPaths.map(path => path.buildFile).filter(Boolean))],
+    ["Build configurations", ordered(o.dependencyPaths.map(path => path.configuration).filter(Boolean))],
   ]);
   sectionText(container, "Scanner finding", text.issue_description);
   sectionText(container, "Root cause", text.root_cause);
@@ -2363,7 +2840,9 @@ function finding(container, f) {
   const titleBox = node("span", undefined, "finding-title");
   const observations = visibleObservations(f);
   const selected = scannerView ? observations[0] : null;
-  titleBox.append(node("b", selected ? selected.name : f.title), node("small", [scannerView || f.scanners.join(", "), f.ids.join(", "), f.package].filter(available).join(" \u00b7 ")));
+  const actionLocation = f.declarations.map(([, , path, start]) => path + (start ? ":" + start : ""))[0] ||
+    f.locations.map(([path, start]) => path + (start ? ":" + start : ""))[0];
+  titleBox.append(node("b", f.title), node("small", [scannerView || f.scanners.join(", "), f.ids.join(", "), actionLocation || f.package].filter(available).join(" \u00b7 ")));
   summary.append(badge(f.severity), badge("", labels[f.disposition]), document.createTextNode(" "), titleBox);
   element.append(summary);
   element.addEventListener("toggle", () => {
@@ -2373,12 +2852,19 @@ function finding(container, f) {
     const scannerEvidence = selected && f.package ? data.descriptions[selected.description] : null;
     const [problem, risk] = scannerEvidence ? [scannerEvidence.issue_description, scannerEvidence.security_impact]
       : data.findingText[f.text];
-    sectionText(body, "What is the problem?", problem);
-    sectionText(body, "Why is it dangerous?", risk);
+    if (f.severity === "UNKNOWN") {
+      sectionText(body, "Review unrated finding", "Open the scanner evidence and review the rule or advisory, affected version or resource, and exposure in your deployment.");
+    }
+    details(body, "Vulnerability description and impact", content => {
+      sectionText(content, "Description", problem);
+      if (risk !== problem) sectionText(content, "Impact", risk);
+    });
     fields(body, [
       ["Application modules", f.modules], ["Technology", f.technologies],
       ["Package", f.package], ["Installed version", f.version], ["Dependency type", f.relationship],
-      ["Parent dependencies", f.parents], ["Verified fixed version", "Unavailable in the scan evidence"],
+      ["Direct dependencies", ordered(observations.flatMap(o => o.dependencyPaths.map(path => path.chain[1].filter(Boolean).join(":"))))],
+      ["Containing archives", ordered(observations.flatMap(o => o.containingArtifacts))],
+      ["Advisory-backed fixed versions", ordered(observations.flatMap(o => o.advisoryFixes))],
       ["Scanner-reported fixed versions", ordered(observations.flatMap(o => o.fixed || []))],
       ["False-positive review status", f.review ? f.review.approvalStatus : "No review recorded"],
     ]);
@@ -2390,6 +2876,9 @@ function finding(container, f) {
         body.append(node("h4", "Review references"));
         links(body, f.review.advisoryReferences);
       }
+    }
+    if (observations.some(o => o.containingArtifacts.length)) {
+      sectionText(body, "Bundled package remediation", "Confirm that the replacement containing archive bundles a patched version, then inspect the rebuilt artifact and rerun the scan.");
     }
     body.append(node("h4", "Affected source and related build files"));
     showLocations(body, f);
@@ -2520,10 +3009,10 @@ renderInventory();
 
 function selectScanner(name) {
   scannerView = name;
-  const position = scannerViews.indexOf(name);
+  const position = scannerNavigation.indexOf(name);
   byId("scanner-view").value = name;
   byId("previous-scanner").disabled = position <= 0;
-  byId("next-scanner").disabled = position + 1 >= scannerViews.length;
+  byId("next-scanner").disabled = position + 1 >= scannerNavigation.length;
   byId("priority").hidden = name === "Syft";
   byId("findings").hidden = name === "Syft";
   byId("inventory").hidden = Boolean(name && name !== "Syft");
@@ -2538,8 +3027,8 @@ function selectScanner(name) {
   renderPriority();
 }
 byId("scanner-view").addEventListener("change", event => selectScanner(event.target.value));
-byId("previous-scanner").addEventListener("click", () => selectScanner(scannerViews[scannerViews.indexOf(scannerView) - 1]));
-byId("next-scanner").addEventListener("click", () => selectScanner(scannerViews[scannerViews.indexOf(scannerView) + 1]));
+byId("previous-scanner").addEventListener("click", () => selectScanner(scannerNavigation[scannerNavigation.indexOf(scannerView) - 1]));
+byId("next-scanner").addEventListener("click", () => selectScanner(scannerNavigation[scannerNavigation.indexOf(scannerView) + 1]));
 byId("inventory-nav").addEventListener("click", () => selectScanner("Syft"));
 selectScanner("");"""
 

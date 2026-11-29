@@ -62,5 +62,8 @@ fi
 if command -v sha256sum >/dev/null; then digest="$(sha256sum < "$work/bootstrap.sh")"
 else digest="$(shasum -a 256 < "$work/bootstrap.sh")"; fi
 [[ ${digest%% *} == "$bootstrap_sha" ]] || { echo "Bootstrap SHA-256 mismatch." >&2; exit 2; }
-GH_TOKEN="$token" "$BASH" "$work/bootstrap.sh" --public --commit "$rev" --archive-sha256 "$archive_sha" -- "$@"
+# Capture the launcher status explicitly so Bash 3.2 runs the EXIT trap.
+status=0
+GH_TOKEN="$token" "$BASH" "$work/bootstrap.sh" --public --commit "$rev" --archive-sha256 "$archive_sha" -- "$@" || status=$?
+exit "$status"
 ' accidion-public FULL_COMMIT_SHA BOOTSTRAP_SHA256 KIT_ARCHIVE_SHA256
