@@ -76,7 +76,11 @@ To run only secret scanning and code security scanning, set:
 SCANNERS=gitleaks,semgrep
 ```
 
-Available scanners: `gitleaks`, `semgrep`, `dependency-check`, `syft`, `grype`, `checkov`. Use `SCANNERS=all` to run all applicable scanners. Grype may also require Syft for application SBOM scanning.
+**Available scanners:** `gitleaks`, `semgrep`, `dependency-check`, `syft`, `grype`, `checkov`.
+
+Use `SCANNERS=all` for all applicable scanners or specify individual scanners separated by commas.
+
+**Note:** Grype may automatically require Syft for application SBOM scanning.
 
 | Property | Description |
 |---|---|
