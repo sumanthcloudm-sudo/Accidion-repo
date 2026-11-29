@@ -76,15 +76,15 @@ To run only secret scanning and code security scanning, set:
 SCANNERS=gitleaks,semgrep
 ```
 
-Available scanner names: `gitleaks`, `semgrep`, `dependency-check`, `syft`, `grype`, `checkov`. Use `SCANNERS=all` to run all applicable scanners. Keep the other properties as required. Grype may also require Syft for application SBOM scanning.
+Available scanners: `gitleaks`, `semgrep`, `dependency-check`, `syft`, `grype`, `checkov`. Use `SCANNERS=all` to run all applicable scanners. Grype may also require Syft for application SBOM scanning.
 
-| Property | Description | Default |
-| --- | --- | --- |
-| `PROJECT_ROOT` | Application path to scan. Use `.` or an absolute path. | `.` |
-| `OUTPUT_DIR` | Writable private report and log output path outside the scanned application. | `~/.accidion/reports/` when blank |
-| `SCANNERS` | Use `all` or a comma-separated list of scanner names: `gitleaks`, `semgrep`, `dependency-check`, `syft`, `grype`, `checkov`. | `all` |
-| `DOCKER_IMAGE` | Existing local Docker image to scan with Grype. | Blank |
-| `BUILD_IMAGE` | Build and scan a Docker image with Grype. Leave `DOCKER_IMAGE` blank when enabled. | `false` |
+| Property | Description |
+|---|---|
+| `PROJECT_ROOT` | Application path to scan. |
+| `OUTPUT_DIR` | Optional custom output path for reports and logs outside the application. |
+| `SCANNERS` | Select all or specific security scanners. |
+| `DOCKER_IMAGE` | Existing local Docker image to scan. |
+| `BUILD_IMAGE` | Build and scan a Docker image. Leave `DOCKER_IMAGE` blank when enabled. |
 
 3. Save the properties file and run the script again to apply the updated configuration:
 
