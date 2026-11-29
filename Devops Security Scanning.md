@@ -88,7 +88,7 @@ Use `SCANNERS=all` for all applicable scanners or specify individual scanners se
 | `DOCKER_IMAGE` | Existing local Docker image to scan. |
 | `BUILD_IMAGE` | Build and scan a Docker image. Leave `DOCKER_IMAGE` blank when enabled. |
 
-**Note:** Custom output paths must be writable and outside the application directory. Application security reports are automatically exported to the application's `reports/` folder.
+**Note:** Custom output paths must be writable and outside the application directory.
 
 3. Save the properties file and run the script again to apply the updated configuration:
 
