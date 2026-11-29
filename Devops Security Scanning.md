@@ -41,8 +41,6 @@ After the scan, developers can open `reports/security-dashboard.html`, when gene
 
 4. Once the scan is complete, open `reports/security-dashboard.html`, when available, to review security findings and recommended fixes. Alternatively, open `reports/security-summary.json`.
 
-**Note:** Use Git Bash on Windows and Bash on Linux or macOS. The script attempts to install missing tools where supported.
-
 ## 4. Properties file configuration
 
 Keep one `security-scan.properties` file in the application root where you start the launcher. For a custom application path, edit this same file in the directory from which you launch the scan. The launcher reads it at startup and resolves relative paths from the properties file's directory.
