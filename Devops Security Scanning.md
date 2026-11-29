@@ -15,11 +15,11 @@ The script detects the environment, checks prerequisites, runs applicable securi
 | Grype | Identify vulnerable application packages and Docker image packages. |
 | Checkov | Detect infrastructure and Dockerfile misconfigurations. |
 
-## 2. Provide security-scan.sh
+## 2. Security Scanning Script (security-scan.sh)
 
-[Download raw script](https://raw.githubusercontent.com/sumanthcloudm-sudo/Accidion-repo/refs/heads/standalone-cross-platform/security-scan.sh)
+The `security-scan.sh` script automates the security scanning process using a single command. Developers can use this script to scan their application and generate security reports.
 
-Developers only need this standalone script from the Accidion repository. It includes the supporting scripts and default scanner configurations. The optional properties file is created automatically on the first normal scan if it is missing.
+The script is provided along with this document in the shared folder.
 
 ## 3. Steps to run the security scan
 
