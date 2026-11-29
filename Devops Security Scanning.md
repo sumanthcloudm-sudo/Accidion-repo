@@ -1,12 +1,10 @@
 # Accidion DevSecOps Security Scanning Guide
 
-## 1. Purpose of the security scripts
+## 1. Purpose of the Security Scripts
 
-Accidion scans an application for exposed secrets, source-code issues, vulnerable dependencies and packages, and infrastructure misconfigurations. It also generates a software bill of materials (SBOM) when supported package inputs are present.
+The Accidion security scanning script helps developers identify security vulnerabilities in application code, dependencies, container images and infrastructure before deployment.
 
-The launcher detects the operating system and CPU architecture, checks for prerequisites such as Python, and attempts to install missing prerequisites and applicable scanners where supported. It can reuse compatible tools and cached vulnerability data. Installation depends on package availability, permissions, and network access.
-
-Accidion discovers inputs in the application directory, including source files, build files and archives, package manifests and lockfiles, Dockerfiles, and supported infrastructure definitions. Package discovery includes supported inputs for Java, JavaScript and TypeScript, Python, Go, .NET, Rust, Ruby, and PHP. Coverage varies by scanner. For example, the bundled Semgrep rules cover Java and SQL, and OWASP Dependency-Check runs for Maven or Gradle build files or Java archives. The scan writes JSON reports and a consolidated summary with scanner statuses and findings.
+The script detects the environment, checks prerequisites, runs applicable security scanners and generates reports to help developers identify and resolve security issues.
 
 | Scanner | Purpose |
 |---|---|
