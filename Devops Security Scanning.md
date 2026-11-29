@@ -81,10 +81,12 @@ Available scanners: `gitleaks`, `semgrep`, `dependency-check`, `syft`, `grype`, 
 | Property | Description |
 |---|---|
 | `PROJECT_ROOT` | Application path to scan. |
-| `OUTPUT_DIR` | Optional custom output path for reports and logs outside the application. |
+| `OUTPUT_DIR` | Custom output path for detailed reports and logs. Leave blank to use the default location. |
 | `SCANNERS` | Select all or specific security scanners. |
 | `DOCKER_IMAGE` | Existing local Docker image to scan. |
 | `BUILD_IMAGE` | Build and scan a Docker image. Leave `DOCKER_IMAGE` blank when enabled. |
+
+**Note:** Custom output paths must be writable and outside the application directory. Application security reports are automatically exported to the application's `reports/` folder.
 
 3. Save the properties file and run the script again to apply the updated configuration:
 
