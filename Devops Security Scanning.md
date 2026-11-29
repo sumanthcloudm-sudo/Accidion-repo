@@ -54,6 +54,20 @@ The `security-scan.properties` file allows developers to pass inputs without mod
    BUILD_IMAGE=false
    ```
 
+### Example: Custom Application and Output Paths
+
+For a Java application named `payment-service`, update the generated properties file as follows:
+
+```properties
+PROJECT_ROOT=/home/developer/payment-service
+OUTPUT_DIR=/home/developer/security-reports
+SCANNERS=all
+DOCKER_IMAGE=
+BUILD_IMAGE=false
+```
+
+Replace the sample paths with your actual paths. Application reports are exported to `/home/developer/payment-service/reports/`, while detailed scan history and logs are stored under `/home/developer/security-reports/`.
+
 | Property | Description | Default |
 | --- | --- | --- |
 | `PROJECT_ROOT` | Application path to scan. Use `.` or an absolute path. | `.` |
