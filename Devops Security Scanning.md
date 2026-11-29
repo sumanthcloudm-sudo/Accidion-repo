@@ -83,6 +83,15 @@ BUILD_IMAGE=false
 
 **Available scanners:** `gitleaks`, `semgrep`, `dependency-check`, `syft`, `grype`, `checkov`.
 
+| Scanner configuration | Description |
+|---|---|
+| `SCANNERS=all` | Run all applicable security scanners. |
+| `SCANNERS=gitleaks` | Run a single scanner. |
+| `SCANNERS=gitleaks,semgrep` | Run multiple selected scanners. |
+| `SCANNERS=grype` | Run Grype for package or Docker image vulnerability scanning. |
+
+Select any individual scanner or combination of scanners based on your application requirements. Separate multiple scanner names with commas.
+
 For Docker image scanning, use `docker images` to identify the image name and tag, then configure `DOCKER_IMAGE` and select `grype` or `all`. Ensure Docker is running.
 
 ### Step 3: Run with the Updated Configuration
