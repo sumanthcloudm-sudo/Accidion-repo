@@ -21,6 +21,12 @@ The `security-scan.sh` script runs all applicable security scans and generates r
 
 The script is available in the **Accidion DevSecOps Scanner Kit** folder.
 
+```text
+Accidion DevSecOps Scanner Kit/
+├── Devops Security Scanning.md
+└── security-scan.sh
+```
+
 ## 3. Steps to run the security scan
 
 1. Download `security-scan.sh`.
