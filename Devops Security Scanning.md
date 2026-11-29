@@ -17,7 +17,7 @@ The script detects the environment, checks prerequisites, runs applicable securi
 
 ## 2. Security Scanning Script (security-scan.sh)
 
-The `security-scan.sh` script runs all applicable security scans and generates reports using a single command.
+The `security-scan.sh` script runs all applicable security scans and generates JSON reports and an HTML security dashboard using a single command.
 
 The script is available in the **Accidion DevSecOps Scanner Kit** folder.
 
@@ -26,6 +26,8 @@ Accidion DevSecOps Scanner Kit/
 ├── Devops Security Scanning.md
 └── security-scan.sh
 ```
+
+After the scan, developers can open `reports/security-dashboard.html`, when generated, to review security findings, severity levels and recommended fixes.
 
 ## 3. Steps to run the security scan
 
