@@ -80,8 +80,6 @@ SCANNERS=gitleaks,semgrep
 
 Use `SCANNERS=all` for all applicable scanners or specify individual scanners separated by commas.
 
-**Note:** Grype may automatically require Syft for application SBOM scanning.
-
 | Property | Description |
 |---|---|
 | `PROJECT_ROOT` | Application path to scan. |
