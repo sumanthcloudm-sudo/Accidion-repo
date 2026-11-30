@@ -25,9 +25,19 @@ Use it with Core Java, Spring Boot, microservices, Maven, Gradle, multi-module b
 
 The launcher contains its Python scripts and scanner configurations. It detects the platform, discovers application inputs, attempts to resolve Java dependencies when needed and writes JSON reports.
 
-## Default configuration
+## Properties File Configuration
 
-The first normal run creates `security-scan.properties` in the application root if it is missing. Edit that one file for subsequent scans.
+The `security-scan.properties` file allows developers to configure the application root, private report output directory, scanner selection and Docker image inputs without modifying the scanning script.
+
+### Step 1: Execute the security scan
+
+Run a single command from the application root:
+
+```bash
+bash security-scan.sh
+```
+
+The first normal execution automatically creates `security-scan.properties` if it is missing and runs the applicable scanners using the default configuration:
 
 ```properties
 PROJECT_ROOT=.
@@ -37,7 +47,33 @@ DOCKER_IMAGE=
 BUILD_IMAGE=false
 ```
 
-All six scanners are selected by default. Stages without applicable inputs may be skipped. Set `OUTPUT_DIR` to change the private report parent. The application-local JSON export stays in the scanned application's `reports/` directory.
+### Step 2: Customize the configuration (optional)
+
+Edit the automatically generated properties file if custom inputs are required. For example:
+
+```properties
+PROJECT_ROOT=/home/developer/payment-service
+OUTPUT_DIR=/home/developer/security-reports
+SCANNERS=gitleaks,semgrep
+DOCKER_IMAGE=
+BUILD_IMAGE=false
+```
+
+| Property | Description |
+| --- | --- |
+| `PROJECT_ROOT` | Application root directory. |
+| `OUTPUT_DIR` | Private report parent directory, outside the application. Leave blank for the default. |
+| `SCANNERS` | `all` or a comma-separated list of scanner names. |
+| `DOCKER_IMAGE` | Existing Docker image to scan, when required. |
+| `BUILD_IMAGE` | Whether to build a Docker image for scanning. |
+
+After editing, run the same command:
+
+```bash
+bash security-scan.sh
+```
+
+No manual properties file creation or script modification is required. All six scanners are selected by default; stages without applicable inputs may be skipped. The application-local JSON export remains in the scanned application's `reports/` directory.
 
 ## Scanners and JSON reports
 
