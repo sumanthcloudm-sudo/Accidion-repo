@@ -53,7 +53,7 @@ Run the following command from your application root directory:
 bash security-scan.sh
 ```
 
-The script creates the default properties file during a normal first run if it is missing.
+During the first normal run, the script automatically creates `security-scan.properties` in the application root if it is missing, then executes the applicable scanners using the default settings. **Only one command is required; manual file creation is not necessary.**
 
 **Default Properties Configuration:**
 
@@ -65,9 +65,9 @@ DOCKER_IMAGE=
 BUILD_IMAGE=false
 ```
 
-### Step 2: Configure the Required Inputs
+### Step 2: Customize the Automatically Created Properties (Optional)
 
-Developers can customize the properties based on their application requirements. If the properties file is not present, save the configuration as `security-scan.properties` in the application root directory.
+Developers do not need to manually create `security-scan.properties` for a normal first run. The single command above creates it automatically if it is missing, with the defaults shown in Step 1. Developers can then edit that generated file to configure their application requirements. If the file already exists, the script uses the existing settings instead of replacing them.
 
 ```properties
 PROJECT_ROOT=/home/developer/payment-service
@@ -93,7 +93,7 @@ Save `security-scan.properties` and execute:
 bash security-scan.sh
 ```
 
-The script automatically reads the configured inputs and runs the applicable security scanners.
+The script automatically reads the saved configuration and runs the applicable scanners. Developers continue to use the same single command, `bash security-scan.sh`, for subsequent scans; no script edits or extra setup commands are required for properties-file configuration.
 
 ## 5. Understanding the Security Reports
 
